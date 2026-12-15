@@ -1,0 +1,6 @@
+{
+  "name": "Rakit 9:16 — Studio Video Edukasi Vertikal",
+  "description": "Aplikasi web client-side berbasis HTML5 Canvas, Web Audio API, dan MediaRecorder untuk merakit video edukasi vertikal 9:16 (1080x1920) lengkap dengan cross-fade, subtitle kata kunci, callout badge, dan ekspor langsung di browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
