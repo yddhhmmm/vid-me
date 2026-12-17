@@ -60,6 +60,7 @@ export default function App() {
   const [callouts, setCallouts] = useState<string[]>(['', '', '', '']);
   const [calloutPosition, setCalloutPosition] = useState<CalloutPosition>('top-left');
   const [enableAmbientParticles, setEnableAmbientParticles] = useState<boolean>(true);
+  const [enablePunchInZoom, setEnablePunchInZoom] = useState<boolean>(true);
 
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -124,6 +125,7 @@ export default function App() {
     subtitleStyle,
     calloutPosition,
     enableAmbientParticles,
+    enablePunchInZoom,
   });
 
   useEffect(() => {
@@ -140,6 +142,7 @@ export default function App() {
       subtitleStyle,
       calloutPosition,
       enableAmbientParticles,
+      enablePunchInZoom,
     };
   }, [
     slots,
@@ -154,6 +157,7 @@ export default function App() {
     subtitleStyle,
     calloutPosition,
     enableAmbientParticles,
+    enablePunchInZoom,
   ]);
 
   const drawAtTime = useCallback((timeSeconds: number) => {
@@ -180,6 +184,7 @@ export default function App() {
       subtitleStyle: latest.subtitleStyle,
       calloutPosition: latest.calloutPosition,
       enableAmbientParticles: latest.enableAmbientParticles,
+      enablePunchInZoom: latest.enablePunchInZoom,
     });
   }, []);
 
@@ -300,6 +305,7 @@ export default function App() {
     subtitleStyle,
     calloutPosition,
     enableAmbientParticles,
+    enablePunchInZoom,
     drawAtTime,
     syncVideosForTime,
   ]);
@@ -1075,6 +1081,7 @@ export default function App() {
                 bgm={bgm}
                 bgmVolume={bgmVolume}
                 enableAmbientParticles={enableAmbientParticles}
+                enablePunchInZoom={enablePunchInZoom}
                 isLoadingAudio={isLoadingAudio}
                 activePreviewScene={activePreviewScene}
                 isRendering={isBusyRender}
@@ -1089,6 +1096,7 @@ export default function App() {
                 onRemoveBgm={handleRemoveBgm}
                 onChangeBgmVolume={setBgmVolume}
                 onToggleAmbientParticles={setEnableAmbientParticles}
+                onTogglePunchInZoom={setEnablePunchInZoom}
               />
             )}
 

@@ -63,6 +63,9 @@ export const CROSSFADE_DURATION = 0.5;
 export const END_BUFFER_SECONDS = 0.8;
 export const SUBTITLE_POP_DURATION = 0.15;
 export const BADGE_SLIDE_DURATION = 0.38;
+export const PUNCH_IN_MIN_SCENE_DURATION = 10;
+export const PUNCH_IN_TARGET_SCALE = 1.08;
+export const PUNCH_IN_EASE_DURATION = 0.35;
 export const SCENE_COUNT = 4;
 
 /**
@@ -491,26 +494,103 @@ function easeOutCubic(t: number): number {
 }
 
 /**
+ * Determine the local trigger time (seconds from scene start) for automatic
+ * Punch-in Zoom on scenes longer than 10 seconds. Snaps to the subtitle chunk
+ * transition closest to 50% of the scene duration (within 35%–65%), or falls
+ * back to exact 50% if no subtitle boundary sits in that window.
+ */
+export function computePunchInTriggerLocalTime(
+  sceneRange: SceneRange,
+  subtitles: SubtitleEntry[]
+): number | null {
+  if (sceneRange.duration <= PUNCH_IN_MIN_SCENE_DURATION) {
+    return null;
+  }
+
+  const midpointGlobal = sceneRange.start + sceneRange.duration * 0.5;
+  const windowStart = sceneRange.start + sceneRange.duration * 0.35;
+  const windowEnd = sceneRange.start + sceneRange.duration * 0.65;
+
+  let bestGlobal: number | null = null;
+  let bestDistance = Infinity;
+
+  for (const sub of subtitles) {
+    if (sub.start >= windowStart && sub.start <= windowEnd) {
+      const dist = Math.abs(sub.start - midpointGlobal);
+      if (dist < bestDistance) {
+        bestDistance = dist;
+        bestGlobal = sub.start;
+      }
+    }
+  }
+
+  const chosenGlobal = bestGlobal ?? midpointGlobal;
+  return Math.max(0.5, chosenGlobal - sceneRange.start);
+}
+
+/**
  * Compute continuous Ken Burns slow camera zoom (1.00 -> 1.06) and gentle
- * alternating pan across each scene so footage feels alive and unified.
+ * alternating pan across each scene, plus optional automatic Punch-in Zoom
+ * to 1.08x (0.35s fast ease-out, slightly centered toward subject) near 50%
+ * for scenes longer than 10 seconds.
  */
 export function computeKenBurnsTransform(
   localTime: number,
   sceneDuration: number,
-  sceneIndex: number
+  sceneIndex: number,
+  options?: {
+    punchInEnabled?: boolean;
+    punchInTriggerLocalTime?: number | null;
+  }
 ): KenBurnsTransform {
-  const progress = Math.max(0, Math.min(1, localTime / Math.max(0.1, sceneDuration)));
-  // Subtle S-curve feel blended with linear so motion never feels stalled at edges
+  const safeDuration = Math.max(0.1, sceneDuration);
+  const progress = Math.max(0, Math.min(1, localTime / safeDuration));
   const eased = progress * 0.8 + smoothstep(progress) * 0.2;
-  const scale = 1.0 + 0.06 * eased;
+  const baseScale = 1.0 + 0.06 * eased;
 
-  // Alternate gentle lateral/vertical drift strictly within the 6% zoom bleed
   const dirX = sceneIndex % 2 === 0 ? 1 : -1;
   const dirY = sceneIndex % 3 === 0 ? -1 : 1;
-  const panX = dirX * (eased - 0.5) * 24;
-  const panY = dirY * (eased - 0.5) * 20;
+  let panX = dirX * (eased - 0.5) * 24;
+  let panY = dirY * (eased - 0.5) * 20;
 
-  return { scale, panX, panY };
+  const trigger = options?.punchInTriggerLocalTime ?? null;
+  if (
+    options?.punchInEnabled &&
+    safeDuration > PUNCH_IN_MIN_SCENE_DURATION &&
+    trigger !== null &&
+    localTime >= trigger
+  ) {
+    // Capture the base Ken Burns scale right at the trigger moment so there is zero jump
+    const triggerProgress = Math.max(0, Math.min(1, trigger / safeDuration));
+    const triggerEased = triggerProgress * 0.8 + smoothstep(triggerProgress) * 0.2;
+    const scaleAtTrigger = 1.0 + 0.06 * triggerEased;
+
+    const punchElapsed = localTime - trigger;
+    const punchT = Math.max(0, Math.min(1, punchElapsed / PUNCH_IN_EASE_DURATION));
+    const punchEase = easeOutCubic(punchT);
+
+    // Snappy 0.35s punch-in to 1.08x, then subtle micro-drift (+0.012x) through scene end
+    const afterStart = trigger + PUNCH_IN_EASE_DURATION;
+    const afterSpan = Math.max(0.1, safeDuration - afterStart);
+    const afterProgress =
+      localTime > afterStart
+        ? Math.max(0, Math.min(1, (localTime - afterStart) / afterSpan))
+        : 0;
+
+    const scale =
+      scaleAtTrigger +
+      (PUNCH_IN_TARGET_SCALE - scaleAtTrigger) * punchEase +
+      afterProgress * 0.012;
+
+    // Pull framing slightly closer toward center of subject on punch-in
+    const centerPull = 1 - punchEase * 0.65;
+    panX *= centerPull;
+    panY *= centerPull;
+
+    return { scale, panX, panY };
+  }
+
+  return { scale: baseScale, panX, panY };
 }
 
 /**

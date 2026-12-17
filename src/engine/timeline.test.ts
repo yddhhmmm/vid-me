@@ -4,11 +4,15 @@ import {
   BADGE_SLIDE_DURATION,
   CROSSFADE_DURATION,
   END_BUFFER_SECONDS,
+  PUNCH_IN_EASE_DURATION,
+  PUNCH_IN_MIN_SCENE_DURATION,
+  PUNCH_IN_TARGET_SCALE,
   SUBTITLE_POP_DURATION,
   buildProportionalSubtitles,
   chunkTextIntoShortPhrases,
   computeBadgeSlideIn,
   computeKenBurnsTransform,
+  computePunchInTriggerLocalTime,
   computeSceneMix,
   computeSceneRanges,
   computeSubtitlePopIn,
@@ -173,4 +177,63 @@ test('computeVideoPlayback adjusts speed in speed mode and loops at 1x in loop m
 
 test('formatTimecode formats tabular MM:SS.d cleanly', () => {
   assert.equal(formatTimecode(65.43), '01:05.4');
+});
+
+test('computePunchInTriggerLocalTime returns null for scenes <= 10s and snaps to nearest subtitle change near 50% for scenes > 10s', () => {
+  const shortScene = { index: 0, start: 0, end: 10, duration: 10 };
+  assert.equal(computePunchInTriggerLocalTime(shortScene, []), null);
+
+  const longScene = { index: 1, start: 12, end: 26, duration: 14 }; // midpoint = 19s (local 7s)
+  const subs = [
+    { id: 's1', start: 12, end: 16, text: 'Potongan pertama' },
+    { id: 's2', start: 16, end: 18.6, text: 'Potongan kedua' },
+    { id: 's3', start: 18.6, end: 22.4, text: 'Potongan ketiga tepat di tengah' },
+    { id: 's4', start: 22.4, end: 26, text: 'Potongan keempat' },
+  ];
+  const triggerLocal = computePunchInTriggerLocalTime(longScene, subs);
+  assert.ok(triggerLocal !== null);
+  assert.ok(Math.abs(triggerLocal - 6.6) < 0.001, 'Should snap to subtitle start at 18.6s (local 6.6s)');
+
+  // Without subtitles, falls back cleanly to exact 50% (local 7.0s)
+  assert.equal(computePunchInTriggerLocalTime(longScene, []), 7);
+});
+
+test('computeKenBurnsTransform punches in smoothly over 0.35s to 1.08x when enabled on >10s scenes and respects toggle off', () => {
+  assert.equal(PUNCH_IN_MIN_SCENE_DURATION, 10);
+  assert.equal(PUNCH_IN_TARGET_SCALE, 1.08);
+  assert.equal(PUNCH_IN_EASE_DURATION, 0.35);
+
+  const trigger = 6.5;
+  const duration = 14;
+
+  const justBefore = computeKenBurnsTransform(trigger - 0.01, duration, 0, {
+    punchInEnabled: true,
+    punchInTriggerLocalTime: trigger,
+  });
+  const atTrigger = computeKenBurnsTransform(trigger, duration, 0, {
+    punchInEnabled: true,
+    punchInTriggerLocalTime: trigger,
+  });
+  const midEase = computeKenBurnsTransform(trigger + 0.12, duration, 0, {
+    punchInEnabled: true,
+    punchInTriggerLocalTime: trigger,
+  });
+  const settled = computeKenBurnsTransform(trigger + PUNCH_IN_EASE_DURATION, duration, 0, {
+    punchInEnabled: true,
+    punchInTriggerLocalTime: trigger,
+  });
+
+  // Continuity across trigger (no jump)
+  assert.ok(Math.abs(atTrigger.scale - justBefore.scale) < 0.002);
+  // Rapid ease-out progress partway through 0.35s
+  assert.ok(midEase.scale > atTrigger.scale + 0.025 && midEase.scale < PUNCH_IN_TARGET_SCALE);
+  // Reaches 1.08x cleanly at trigger + 0.35s
+  assert.ok(Math.abs(settled.scale - 1.08) < 0.002);
+
+  // Disabled toggle stays on standard Ken Burns (<= 1.06x)
+  const disabled = computeKenBurnsTransform(trigger + PUNCH_IN_EASE_DURATION, duration, 0, {
+    punchInEnabled: false,
+    punchInTriggerLocalTime: trigger,
+  });
+  assert.ok(disabled.scale < 1.05);
 });

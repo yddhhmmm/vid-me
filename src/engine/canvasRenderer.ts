@@ -11,6 +11,7 @@ import {
   SubtitleToken,
   computeBadgeSlideIn,
   computeKenBurnsTransform,
+  computePunchInTriggerLocalTime,
   computeSceneMix,
   computeSubtitlePopIn,
   getActiveSubtitle,
@@ -36,6 +37,7 @@ export interface FrameRenderContext {
   subtitleStyle: SubtitleStyle;
   calloutPosition: CalloutPosition;
   enableAmbientParticles: boolean;
+  enablePunchInZoom: boolean;
 }
 
 /**
@@ -691,10 +693,15 @@ function drawSceneLayer(
   sceneIndex: number,
   localTime: number,
   sceneDuration: number,
-  alpha: number
+  alpha: number,
+  punchInEnabled: boolean,
+  punchInTriggerLocalTime: number | null
 ): void {
   if (alpha <= 0.005) return;
-  const kb = computeKenBurnsTransform(localTime, sceneDuration, sceneIndex);
+  const kb = computeKenBurnsTransform(localTime, sceneDuration, sceneIndex, {
+    punchInEnabled,
+    punchInTriggerLocalTime,
+  });
 
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -715,7 +722,7 @@ function drawSceneLayer(
 
 /**
  * Master 1080x1920 frame compositor:
- * 1. Active video scene(s) with Ken Burns zoom (1.00 -> 1.06) & smooth 0.5s cross-dissolve
+ * 1. Active video scene(s) with Ken Burns zoom (1.00 -> 1.06), optional Punch-in Zoom (1.08x on >10s scenes), & smooth 0.5s cross-dissolve
  * 2. Optional continuous floating ambient dust / bokeh particles unifying all 4 clips
  * 3. Subtle edge scrim for typography legibility
  * 4. Glassmorphism Callout Badge with smooth slide-in animation per scene
@@ -734,6 +741,19 @@ export function renderCompositionFrame(
   const primarySlot = frame.slots[mix.primaryIndex];
   const secondarySlot = mix.secondaryIndex !== null ? frame.slots[mix.secondaryIndex] : undefined;
 
+  const primaryRange = frame.sceneRanges[mix.primaryIndex];
+  const primaryPunchTrigger =
+    frame.enablePunchInZoom && primaryRange
+      ? computePunchInTriggerLocalTime(primaryRange, frame.subtitles)
+      : null;
+
+  const secondaryRange =
+    mix.secondaryIndex !== null ? frame.sceneRanges[mix.secondaryIndex] : undefined;
+  const secondaryPunchTrigger =
+    frame.enablePunchInZoom && secondaryRange
+      ? computePunchInTriggerLocalTime(secondaryRange, frame.subtitles)
+      : null;
+
   if (mix.isTransitioning && secondarySlot !== undefined && mix.secondaryIndex !== null) {
     drawSceneLayer(
       ctx,
@@ -741,7 +761,9 @@ export function renderCompositionFrame(
       mix.primaryIndex,
       mix.primaryLocalTime,
       mix.primarySceneDuration,
-      1
+      1,
+      frame.enablePunchInZoom,
+      primaryPunchTrigger
     );
     drawSceneLayer(
       ctx,
@@ -749,7 +771,9 @@ export function renderCompositionFrame(
       mix.secondaryIndex,
       mix.secondaryLocalTime,
       mix.secondarySceneDuration,
-      mix.secondaryAlpha
+      mix.secondaryAlpha,
+      frame.enablePunchInZoom,
+      secondaryPunchTrigger
     );
   } else {
     drawSceneLayer(
@@ -758,7 +782,9 @@ export function renderCompositionFrame(
       mix.primaryIndex,
       mix.primaryLocalTime,
       mix.primarySceneDuration,
-      1
+      1,
+      frame.enablePunchInZoom,
+      primaryPunchTrigger
     );
   }
 

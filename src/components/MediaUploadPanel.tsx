@@ -11,6 +11,7 @@ interface MediaUploadPanelProps {
   bgm: DecodedAudioAsset | null;
   bgmVolume: number;
   enableAmbientParticles: boolean;
+  enablePunchInZoom: boolean;
   isLoadingAudio: 'voiceover' | 'bgm' | null;
   activePreviewScene: number | null;
   isRendering: boolean;
@@ -25,6 +26,7 @@ interface MediaUploadPanelProps {
   onRemoveBgm: () => void;
   onChangeBgmVolume: (volume: number) => void;
   onToggleAmbientParticles: (enabled: boolean) => void;
+  onTogglePunchInZoom: (enabled: boolean) => void;
 }
 
 export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
@@ -34,6 +36,7 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
   bgm,
   bgmVolume,
   enableAmbientParticles,
+  enablePunchInZoom,
   isLoadingAudio,
   activePreviewScene,
   isRendering,
@@ -48,6 +51,7 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
   onRemoveBgm,
   onChangeBgmVolume,
   onToggleAmbientParticles,
+  onTogglePunchInZoom,
 }) => {
   const bgmPercent = Math.round(bgmVolume * 100);
 
@@ -417,6 +421,47 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
               onClick={() => onToggleAmbientParticles(false)}
               className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 !enableAmbientParticles
+                  ? 'bg-[#252B37] text-[#F4F5F7] font-semibold'
+                  : 'text-[#94A0B4] hover:text-[#F4F5F7]'
+              }`}
+            >
+              Nonaktif
+            </button>
+          </div>
+        </div>
+
+        {/* Automatic Punch-in Zoom (1,08x) Toggle directly below Ambient Particles */}
+        <div className="bg-[#15181E] border border-white/[0.08] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-semibold text-[#F4F5F7]">
+              Punch-in Zoom (1,08×)
+            </p>
+            <p className="text-xs text-[#94A0B4] mt-0.5">
+              Zoom cepat 0,35 dtk ke tengah objek pada pertengahan adegan (&gt;10 dtk) saat berganti potongan subtitle.
+            </p>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Punch-in Zoom (1,08×)"
+            className="inline-flex items-center p-0.5 rounded-lg bg-[#0D0F12] border border-white/[0.08] shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => onTogglePunchInZoom(true)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                enablePunchInZoom
+                  ? 'bg-[#FACC15] text-[#0D0F12] font-semibold'
+                  : 'text-[#94A0B4] hover:text-[#F4F5F7]'
+              }`}
+            >
+              Aktif
+            </button>
+            <button
+              type="button"
+              onClick={() => onTogglePunchInZoom(false)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                !enablePunchInZoom
                   ? 'bg-[#252B37] text-[#F4F5F7] font-semibold'
                   : 'text-[#94A0B4] hover:text-[#F4F5F7]'
               }`}
