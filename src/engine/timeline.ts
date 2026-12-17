@@ -1,5 +1,7 @@
 export type FitMode = 'speed' | 'loop';
 export type SubtitleMode = 'auto' | 'timed';
+export type SubtitleStyle = 'clean' | 'slim-pill';
+export type CalloutPosition = 'top-left' | 'near-subject';
 
 export interface SceneRange {
   index: number;
@@ -38,9 +40,29 @@ export interface VideoPlaybackParams {
   targetTime: number;
 }
 
+export interface KenBurnsTransform {
+  scale: number;
+  panX: number;
+  panY: number;
+}
+
+export interface PopInAnimation {
+  opacity: number;
+  offsetY: number;
+  scale: number;
+}
+
+export interface SlideInAnimation {
+  opacity: number;
+  offsetX: number;
+}
+
 export const CANVAS_WIDTH = 1080;
 export const CANVAS_HEIGHT = 1920;
-export const CROSSFADE_DURATION = 0.4;
+export const CROSSFADE_DURATION = 0.5;
+export const END_BUFFER_SECONDS = 0.8;
+export const SUBTITLE_POP_DURATION = 0.15;
+export const BADGE_SLIDE_DURATION = 0.38;
 export const SCENE_COUNT = 4;
 
 /**
@@ -83,7 +105,6 @@ export function tokenizeSubtitleLine(text: string, keywords: string[]): Subtitle
   }
 
   const sorted = [...cleanedKeywords].sort((a, b) => b.length - a.length);
-  // Match whole words/phrases case-insensitively with Unicode-safe boundaries
   const pattern = new RegExp(
     `(?<![\\p{L}\\p{N}_])(${sorted.map(escapeRegExp).join('|')})(?![\\p{L}\\p{N}_])`,
     'giu'
@@ -115,6 +136,108 @@ export function tokenizeSubtitleLine(text: string, keywords: string[]): Subtitle
   }
 
   return tokens;
+}
+
+/**
+ * Split any sentence or paragraph into punchy dynamic subtitle chunks
+ * of 4-6 words max (fits cleanly in 1-2 short lines) without orphan 1-word tails.
+ */
+export function chunkTextIntoShortPhrases(
+  text: string,
+  minWords = 4,
+  maxWords = 6
+): string[] {
+  const words = text
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length > 0);
+
+  if (words.length === 0) return [];
+  if (words.length <= maxWords) return [words.join(' ')];
+
+  const chunks: string[][] = [];
+  let current: string[] = [];
+
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    current.push(word);
+
+    const remaining = words.length - (i + 1);
+    const endsPunctuation = /[,.;:!?]$/.test(word);
+
+    // Prefer breaking naturally on punctuation when we have 3+ words and enough left
+    if (endsPunctuation && current.length >= Math.max(3, minWords - 1) && remaining >= 2) {
+      chunks.push(current);
+      current = [];
+      continue;
+    }
+
+    // Target balanced split when near the end so we never leave a 1-2 word orphan chunk
+    if (current.length >= maxWords) {
+      chunks.push(current);
+      current = [];
+    } else if (
+      current.length >= minWords &&
+      remaining > 0 &&
+      remaining < minWords &&
+      current.length + remaining > maxWords
+    ) {
+      // Split remaining evenly across two balanced chunks (e.g. 7 words -> 4 + 3)
+      const splitPoint = Math.ceil((current.length + remaining) / 2);
+      if (current.length >= splitPoint) {
+        chunks.push(current);
+        current = [];
+      }
+    }
+  }
+
+  if (current.length > 0) {
+    // Rebalance if last chunk is a tiny 1-word orphan and previous chunk can lend a word
+    if (current.length === 1 && chunks.length > 0 && chunks[chunks.length - 1].length >= 4) {
+      const prev = chunks[chunks.length - 1];
+      const moved = prev.pop()!;
+      current.unshift(moved);
+    }
+    chunks.push(current);
+  }
+
+  return chunks.map((group) => group.join(' '));
+}
+
+/**
+ * Distribute an array of short phrase chunks proportionally across [rangeStart, rangeEnd]
+ * by spoken word/character weight.
+ */
+function distributeChunksAcrossRange(
+  chunks: string[],
+  rangeStart: number,
+  rangeEnd: number,
+  idPrefix: string,
+  sceneIndex?: number
+): SubtitleEntry[] {
+  if (chunks.length === 0) return [];
+  const span = Math.max(0.15, rangeEnd - rangeStart);
+  const weights = chunks.map((c) => Math.max(8, c.length));
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+
+  let cursor = rangeStart;
+  return chunks.map((chunkText, idx) => {
+    const slice =
+      idx === chunks.length - 1
+        ? Math.max(0.1, rangeEnd - cursor)
+        : (weights[idx] / totalWeight) * span;
+    const start = cursor;
+    const end = idx === chunks.length - 1 ? rangeEnd : cursor + slice;
+    cursor = end;
+
+    return {
+      id: `${idPrefix}-c${idx}`,
+      start,
+      end,
+      text: chunkText,
+      sceneIndex,
+    };
+  });
 }
 
 /**
@@ -158,14 +281,11 @@ export function parseTimecode(raw: string): number | null {
 }
 
 /**
- * Parse timed subtitle script.
- * Supported formats per line:
- *   00:00 - 00:03 | Pernahkah kamu mencium aroma Petrichor saat hujan turun?
- *   [00:00 - 00:03] Pernahkah kamu mencium aroma Petrichor?
- *   0 - 3.5 | Teks subtitle
+ * Parse timed subtitle script and auto-chunk long lines (> 6 words) into
+ * proportional 4-6 word dynamic displays within each timed interval.
  */
-export function parseTimedSubtitles(script: string, totalDuration: number): SubtitleEntry[] {
-  const safeDuration = Math.max(0.1, totalDuration);
+export function parseTimedSubtitles(script: string, audioDuration: number): SubtitleEntry[] {
+  const safeDuration = Math.max(0.1, audioDuration);
   const lines = script
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -187,26 +307,28 @@ export function parseTimedSubtitles(script: string, totalDuration: number): Subt
     const clampedStart = Math.max(0, Math.min(start, safeDuration));
     const clampedEnd = Math.max(clampedStart + 0.1, Math.min(end, safeDuration));
 
-    entries.push({
-      id: `timed-${idx}`,
-      start: clampedStart,
-      end: clampedEnd,
-      text,
-    });
+    const phrases = chunkTextIntoShortPhrases(text, 4, 6);
+    const chunkedEntries = distributeChunksAcrossRange(
+      phrases,
+      clampedStart,
+      clampedEnd,
+      `timed-${idx}`
+    );
+    entries.push(...chunkedEntries);
   });
 
   return entries.sort((a, b) => a.start - b.start);
 }
 
 /**
- * Split subtitle script proportionally by character weight across totalDuration.
- * When mode is 'auto', each non-empty line gets a proportional duration slice.
+ * Split subtitle script into paragraph blocks distributed proportionally across audioDuration,
+ * then break each block into crisp 4-6 word dynamic subtitle chunks.
  */
 export function buildProportionalSubtitles(
   script: string,
-  totalDuration: number
+  audioDuration: number
 ): SubtitleEntry[] {
-  const safeDuration = Math.max(0.4, totalDuration);
+  const safeDuration = Math.max(0.4, audioDuration);
   const lines = script
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -214,12 +336,13 @@ export function buildProportionalSubtitles(
 
   if (lines.length === 0) return [];
 
-  // Weight each line by character length (with a floor so very short lines remain readable)
   const weights = lines.map((line) => Math.max(12, line.length));
   const totalWeight = weights.reduce((acc, w) => acc + w, 0);
 
+  const allEntries: SubtitleEntry[] = [];
   let cursor = 0;
-  return lines.map((text, idx) => {
+
+  lines.forEach((line, idx) => {
     const slice =
       idx === lines.length - 1
         ? Math.max(0.1, safeDuration - cursor)
@@ -228,52 +351,58 @@ export function buildProportionalSubtitles(
     const end = idx === lines.length - 1 ? safeDuration : cursor + slice;
     cursor = end;
 
-    return {
-      id: `auto-${idx}`,
-      start,
-      end,
-      text,
-      sceneIndex: Math.min(SCENE_COUNT - 1, Math.floor((idx / lines.length) * SCENE_COUNT)),
-    };
+    const sceneIndex = Math.min(
+      SCENE_COUNT - 1,
+      Math.floor((idx / lines.length) * SCENE_COUNT)
+    );
+    const phrases = chunkTextIntoShortPhrases(line, 4, 6);
+    allEntries.push(
+      ...distributeChunksAcrossRange(phrases, start, end, `auto-${idx}`, sceneIndex)
+    );
   });
+
+  return allEntries;
 }
 
 /**
- * Compute the 4 scene time ranges spanning [0, totalDuration].
- * If auto mode has exactly 4 subtitle blocks, scene boundaries align proportionally
- * to those 4 blocks (clamped to a healthy minimum duration so cross-fade stays smooth).
- * Otherwise, divides totalDuration evenly into 4 equal scene ranges.
+ * Compute the 4 scene time ranges across `audioDuration + endBuffer`.
+ * Scene 1..3 align to the voiceover narrative blocks; Scene 4 includes the
+ * +0.8s tail buffer so the final spoken word is never clipped.
  */
 export function computeSceneRanges(
-  totalDuration: number,
+  audioDuration: number,
   subtitleMode: SubtitleMode,
-  subtitles: SubtitleEntry[]
+  rawParagraphLines: string[],
+  endBuffer: number = END_BUFFER_SECONDS
 ): SceneRange[] {
-  const safeDuration = Math.max(1.6, totalDuration);
+  const safeAudio = Math.max(1.6, audioDuration);
+  const safeBuffer = Math.max(0, endBuffer);
+  const totalVideoDuration = safeAudio + safeBuffer;
 
-  if (subtitleMode === 'auto' && subtitles.length === SCENE_COUNT) {
-    // Ensure each scene is at least 12% of total duration for visual stability
-    const minShare = safeDuration * 0.12;
-    const rawDurations = subtitles.map((s) => Math.max(minShare, s.end - s.start));
+  if (subtitleMode === 'auto' && rawParagraphLines.length === SCENE_COUNT) {
+    const minShare = safeAudio * 0.14;
+    const weights = rawParagraphLines.map((line) => Math.max(12, line.length));
+    const totalWeight = weights.reduce((a, b) => a + b, 0);
+    const rawDurations = weights.map((w) => Math.max(minShare, (w / totalWeight) * safeAudio));
     const sum = rawDurations.reduce((a, b) => a + b, 0);
 
     let cursor = 0;
     return rawDurations.map((raw, index) => {
-      const duration =
+      const audioSlice =
         index === SCENE_COUNT - 1
-          ? Math.max(0.2, safeDuration - cursor)
-          : (raw / sum) * safeDuration;
+          ? Math.max(0.2, safeAudio - cursor)
+          : (raw / sum) * safeAudio;
       const start = cursor;
-      const end = index === SCENE_COUNT - 1 ? safeDuration : cursor + duration;
-      cursor = end;
-      return { index, start, end, duration };
+      const end = index === SCENE_COUNT - 1 ? totalVideoDuration : cursor + audioSlice;
+      cursor = index === SCENE_COUNT - 1 ? totalVideoDuration : cursor + audioSlice;
+      return { index, start, end, duration: end - start };
     });
   }
 
-  const segment = safeDuration / SCENE_COUNT;
+  const segment = safeAudio / SCENE_COUNT;
   return Array.from({ length: SCENE_COUNT }, (_, index) => {
     const start = index * segment;
-    const end = index === SCENE_COUNT - 1 ? safeDuration : (index + 1) * segment;
+    const end = index === SCENE_COUNT - 1 ? totalVideoDuration : (index + 1) * segment;
     return {
       index,
       start,
@@ -284,70 +413,141 @@ export function computeSceneRanges(
 }
 
 /**
- * Resolve active subtitles cleanly against the final computed scene ranges when
- * in auto mode with 4 blocks so subtitles and scenes switch in exact lockstep.
+ * Resolve dynamic 4-6 word subtitle chunks and the 4 scene ranges (with +0.8s tail buffer)
+ * in exact lockstep with the voiceover duration.
  */
 export function resolveSubtitles(
   script: string,
   mode: SubtitleMode,
-  totalDuration: number
-): { subtitles: SubtitleEntry[]; sceneRanges: SceneRange[] } {
-  const safeDuration = Math.max(1.6, totalDuration);
+  audioDuration: number,
+  endBuffer: number = END_BUFFER_SECONDS
+): {
+  subtitles: SubtitleEntry[];
+  sceneRanges: SceneRange[];
+  totalVideoDuration: number;
+} {
+  const safeAudio = Math.max(1.6, audioDuration);
+  const safeBuffer = Math.max(0, endBuffer);
+  const totalVideoDuration = safeAudio + safeBuffer;
+
+  const nonEmptyLines = script
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  const sceneRanges = computeSceneRanges(safeAudio, mode, nonEmptyLines, safeBuffer);
+
   if (mode === 'timed') {
-    const parsed = parseTimedSubtitles(script, safeDuration);
-    const sceneRanges = computeSceneRanges(safeDuration, 'timed', parsed);
-    return { subtitles: parsed, sceneRanges };
+    const parsed = parseTimedSubtitles(script, safeAudio);
+    return { subtitles: parsed, sceneRanges, totalVideoDuration };
   }
 
-  const rawAuto = buildProportionalSubtitles(script, safeDuration);
-  const sceneRanges = computeSceneRanges(safeDuration, 'auto', rawAuto);
-
-  if (rawAuto.length === SCENE_COUNT) {
-    const aligned = rawAuto.map((entry, idx) => ({
-      ...entry,
-      start: sceneRanges[idx].start,
-      end: sceneRanges[idx].end,
-      sceneIndex: idx,
-    }));
-    return { subtitles: aligned, sceneRanges };
+  // When 4 lines are given in auto mode, chunk each line strictly within its matching scene's audio window
+  if (nonEmptyLines.length === SCENE_COUNT) {
+    const aligned: SubtitleEntry[] = [];
+    nonEmptyLines.forEach((line, idx) => {
+      const range = sceneRanges[idx];
+      const audioEnd = idx === SCENE_COUNT - 1 ? safeAudio : range.end;
+      const phrases = chunkTextIntoShortPhrases(line, 4, 6);
+      aligned.push(
+        ...distributeChunksAcrossRange(phrases, range.start, audioEnd, `scene-${idx}`, idx)
+      );
+    });
+    return { subtitles: aligned, sceneRanges, totalVideoDuration };
   }
 
-  return { subtitles: rawAuto, sceneRanges };
+  const rawAuto = buildProportionalSubtitles(script, safeAudio);
+  return { subtitles: rawAuto, sceneRanges, totalVideoDuration };
 }
 
 /**
- * Find the active subtitle entry at a given playback timestamp.
+ * Find the active subtitle chunk at a given playback timestamp.
+ * Allows the final subtitle chunk to linger gracefully during the +0.8s tail buffer.
  */
 export function getActiveSubtitle(
   subtitles: SubtitleEntry[],
-  currentTime: number
+  currentTime: number,
+  tailLingerSeconds = END_BUFFER_SECONDS
 ): SubtitleEntry | null {
   for (let i = 0; i < subtitles.length; i++) {
     const item = subtitles[i];
     const isLast = i === subtitles.length - 1;
-    if (
-      currentTime >= item.start &&
-      (currentTime < item.end || (isLast && currentTime <= item.end + 0.05))
-    ) {
+    const effectiveEnd = isLast ? item.end + tailLingerSeconds : item.end;
+    if (currentTime >= item.start && currentTime <= effectiveEnd) {
       return item;
     }
   }
   return null;
 }
 
-/**
- * Smoothstep easing for cinematic cross-fades.
- */
 function smoothstep(t: number): number {
   const x = Math.max(0, Math.min(1, t));
   return x * x * (3 - 2 * x);
 }
 
+function easeOutCubic(t: number): number {
+  const x = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - x, 3);
+}
+
+/**
+ * Compute continuous Ken Burns slow camera zoom (1.00 -> 1.06) and gentle
+ * alternating pan across each scene so footage feels alive and unified.
+ */
+export function computeKenBurnsTransform(
+  localTime: number,
+  sceneDuration: number,
+  sceneIndex: number
+): KenBurnsTransform {
+  const progress = Math.max(0, Math.min(1, localTime / Math.max(0.1, sceneDuration)));
+  // Subtle S-curve feel blended with linear so motion never feels stalled at edges
+  const eased = progress * 0.8 + smoothstep(progress) * 0.2;
+  const scale = 1.0 + 0.06 * eased;
+
+  // Alternate gentle lateral/vertical drift strictly within the 6% zoom bleed
+  const dirX = sceneIndex % 2 === 0 ? 1 : -1;
+  const dirY = sceneIndex % 3 === 0 ? -1 : 1;
+  const panX = dirX * (eased - 0.5) * 24;
+  const panY = dirY * (eased - 0.5) * 20;
+
+  return { scale, panX, panY };
+}
+
+/**
+ * Compute smooth 0.15s pop-in / fade-up animation whenever a new subtitle chunk appears.
+ */
+export function computeSubtitlePopIn(
+  elapsedInChunk: number,
+  duration: number = SUBTITLE_POP_DURATION
+): PopInAnimation {
+  const t = Math.max(0, Math.min(1, elapsedInChunk / Math.max(0.01, duration)));
+  const eased = easeOutCubic(t);
+  return {
+    opacity: eased,
+    offsetY: (1 - eased) * 26,
+    scale: 0.94 + 0.06 * eased,
+  };
+}
+
+/**
+ * Compute smooth slide-in animation for the glassmorphism Callout Badge at each scene start.
+ */
+export function computeBadgeSlideIn(
+  localTime: number,
+  duration: number = BADGE_SLIDE_DURATION
+): SlideInAnimation {
+  const t = Math.max(0, Math.min(1, localTime / Math.max(0.01, duration)));
+  const eased = easeOutCubic(t);
+  const rawOffset = (1 - eased) * -48;
+  return {
+    opacity: eased,
+    offsetX: rawOffset === 0 ? 0 : rawOffset,
+  };
+}
+
 /**
  * Compute which scene(s) should be drawn at `currentTime`, including
- * a smooth 0.4s cross-fade centered/ending cleanly at each scene boundary.
- * The cross-fade begins `fadeDuration` seconds before the end of scene i,
- * blending outgoing scene i (1 -> 0) into incoming scene i+1 (0 -> 1).
+ * a smooth 0.5s cross-dissolve ending cleanly at each scene boundary.
  */
 export function computeSceneMix(
   currentTime: number,
@@ -382,7 +582,6 @@ export function computeSceneMix(
   const currentRange = sceneRanges[activeIdx];
   const localTime = Math.max(0, t - currentRange.start);
 
-  // Check if we are in the final `fadeDuration` window of a non-final scene
   if (activeIdx < sceneRanges.length - 1) {
     const effectiveFade = Math.min(
       fadeDuration,
@@ -450,7 +649,6 @@ export function computeVideoPlayback(
     };
   }
 
-  // Loop mode plays at 1.0x and wraps seamlessly
   return {
     playbackRate: 1.0,
     targetTime: safeLocal % safeClip,

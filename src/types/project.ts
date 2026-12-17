@@ -44,10 +44,10 @@ export const DEMO_SUBTITLE_TIMED = [
 export const DEMO_KEYWORDS = 'Petrichor, Geosmin, Aerosol';
 
 export const DEMO_CALLOUTS = [
-  '01 · Hujan Pertama',
-  '02 · Senyawa Geosmin',
-  '03 · Proses Aerosol',
-  '04 · Fakta Sains',
+  '01 • Minyak Tanaman & Geosmin',
+  '02 • Gelembung Udara Mikro',
+  '03 • Semprotan Aerosol',
+  '04 • Indra Penciuman',
 ];
 
 export const DEMO_SCENE_TITLES = [

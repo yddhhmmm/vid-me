@@ -2,18 +2,21 @@ import React from 'react';
 import {
   SubtitleEntry,
   SubtitleMode,
+  SubtitleStyle,
   formatTimecode,
   tokenizeSubtitleLine,
 } from '../engine/timeline';
 
 interface SubtitleEditorPanelProps {
   subtitleMode: SubtitleMode;
+  subtitleStyle: SubtitleStyle;
   subtitleScript: string;
   keywordsRaw: string;
   parsedKeywords: string[];
   resolvedSubtitles: SubtitleEntry[];
   activeTime: number;
   onChangeSubtitleMode: (mode: SubtitleMode) => void;
+  onChangeSubtitleStyle: (style: SubtitleStyle) => void;
   onChangeSubtitleScript: (script: string) => void;
   onChangeKeywordsRaw: (raw: string) => void;
   onInsertTimedTemplate: () => void;
@@ -22,12 +25,14 @@ interface SubtitleEditorPanelProps {
 
 export const SubtitleEditorPanel: React.FC<SubtitleEditorPanelProps> = ({
   subtitleMode,
+  subtitleStyle,
   subtitleScript,
   keywordsRaw,
   parsedKeywords,
   resolvedSubtitles,
   activeTime,
   onChangeSubtitleMode,
+  onChangeSubtitleStyle,
   onChangeSubtitleScript,
   onChangeKeywordsRaw,
   onInsertTimedTemplate,
@@ -43,12 +48,12 @@ export const SubtitleEditorPanel: React.FC<SubtitleEditorPanelProps> = ({
               id="subtitle-script-heading"
               className="text-base font-semibold text-[#F4F5F7] tracking-tight"
             >
-              Naskah & Timing Subtitle
+              Naskah & Subtitle Dinamis (4–6 Kata)
             </h2>
             <p className="text-xs text-[#94A0B4] mt-1">
               {subtitleMode === 'auto'
-                ? 'Tulis 1 baris per segmen (4 baris akan otomatis dibagi proporsional ke Adegan 1–4 mengikuti durasi Voiceover).'
-                : 'Gunakan format MM:SS - MM:SS | Teks subtitle pada setiap baris.'}
+                ? 'Setiap paragraf dipecah otomatis menjadi potongan 4–6 kata (maks. 2 baris) dengan animasi pop-in 0,15 dtk.'
+                : 'Format MM:SS - MM:SS | Teks. Kalimat panjang tetap dipecah otomatis menjadi potongan pendek 4–6 kata.'}
             </p>
           </div>
 
@@ -82,6 +87,45 @@ export const SubtitleEditorPanel: React.FC<SubtitleEditorPanelProps> = ({
           </div>
         </div>
 
+        {/* Visual Subtitle Style Selector (Clean Stroked Text vs Ultra-Slim Pill) */}
+        <div className="bg-[#15181E] border border-white/[0.08] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-xs font-semibold text-[#F4F5F7]">Gaya Tampilan Subtitle</p>
+            <p className="text-xs text-[#94A0B4] mt-0.5">
+              Tanpa kotak hitam besar — pilih teks modern dengan stroke/shadow atau pil sangat tipis.
+            </p>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Gaya tampilan subtitle"
+            className="inline-flex items-center p-0.5 rounded-lg bg-[#0D0F12] border border-white/[0.08] shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => onChangeSubtitleStyle('clean')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                subtitleStyle === 'clean'
+                  ? 'bg-[#FACC15] text-[#0D0F12] font-semibold'
+                  : 'text-[#94A0B4] hover:text-[#F4F5F7]'
+              }`}
+            >
+              Teks Bersih
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeSubtitleStyle('slim-pill')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                subtitleStyle === 'slim-pill'
+                  ? 'bg-[#FACC15] text-[#0D0F12] font-semibold'
+                  : 'text-[#94A0B4] hover:text-[#F4F5F7]'
+              }`}
+            >
+              Pil Tipis
+            </button>
+          </div>
+        </div>
+
         <div className="space-y-2">
           <div className="flex items-center justify-between">
             <label
@@ -102,7 +146,7 @@ export const SubtitleEditorPanel: React.FC<SubtitleEditorPanelProps> = ({
           </div>
           <textarea
             id="subtitle-script-textarea"
-            rows={6}
+            rows={5}
             value={subtitleScript}
             onChange={(e) => onChangeSubtitleScript(e.target.value)}
             placeholder={
@@ -159,7 +203,7 @@ export const SubtitleEditorPanel: React.FC<SubtitleEditorPanelProps> = ({
         )}
       </section>
 
-      {/* Computed Subtitle Segments Table */}
+      {/* Computed Dynamic Chunks Table */}
       <section
         aria-labelledby="segments-preview-heading"
         className="pt-5 border-t border-white/[0.08] space-y-3"
@@ -169,19 +213,22 @@ export const SubtitleEditorPanel: React.FC<SubtitleEditorPanelProps> = ({
             id="segments-preview-heading"
             className="text-sm font-semibold text-[#F4F5F7]"
           >
-            Daftar Segmen Aktif
+            Potongan Subtitle Aktif (4–6 Kata / Tampilan)
           </h3>
-          <span className="text-xs font-mono tabular-nums text-[#94A0B4]">
-            {resolvedSubtitles.length} segmen
+          <span
+            data-testid="subtitle-chunk-count"
+            className="text-xs font-mono tabular-nums text-[#94A0B4]"
+          >
+            {resolvedSubtitles.length} potongan
           </span>
         </div>
 
         {resolvedSubtitles.length === 0 ? (
           <div className="rounded-xl bg-[#15181E] border border-white/[0.06] px-4 py-6 text-center text-xs text-[#94A0B4]">
-            Masukkan naskah subtitle di atas untuk melihat pembagian waktu dan sorotan kata kunci.
+            Masukkan naskah subtitle di atas untuk melihat pemecahan otomatis 4–6 kata per tampilan.
           </div>
         ) : (
-          <div className="divide-y divide-white/[0.06] rounded-xl bg-[#15181E] border border-white/[0.08] overflow-hidden">
+          <div className="divide-y divide-white/[0.06] rounded-xl bg-[#15181E] border border-white/[0.08] overflow-hidden max-h-[300px] overflow-y-auto">
             {resolvedSubtitles.map((entry, idx) => {
               const isActive = activeTime >= entry.start && activeTime < entry.end;
               const tokens = tokenizeSubtitleLine(entry.text, parsedKeywords);
@@ -189,9 +236,9 @@ export const SubtitleEditorPanel: React.FC<SubtitleEditorPanelProps> = ({
                 <button
                   key={entry.id}
                   type="button"
-                  onClick={() => onSeekToTime(entry.start + 0.05)}
-                  className={`w-full text-left px-4 py-3 flex items-start gap-4 transition-colors hover:bg-white/[0.03] ${
-                    isActive ? 'bg-[#FACC15]/[0.07]' : ''
+                  onClick={() => onSeekToTime(entry.start + 0.16)}
+                  className={`w-full text-left px-4 py-2.5 flex items-start gap-4 transition-colors hover:bg-white/[0.03] ${
+                    isActive ? 'bg-[#FACC15]/[0.08]' : ''
                   }`}
                 >
                   <div className="shrink-0 w-28 font-mono tabular-nums text-xs text-[#94A0B4] pt-0.5">
@@ -199,7 +246,7 @@ export const SubtitleEditorPanel: React.FC<SubtitleEditorPanelProps> = ({
                       {formatTimecode(entry.start)}–{formatTimecode(entry.end)}
                     </span>
                     <div className="text-[11px] text-[#6B768A] mt-0.5">
-                      Segmen {idx + 1}
+                      Potongan {idx + 1}
                     </div>
                   </div>
                   <p className="text-sm leading-snug text-white">

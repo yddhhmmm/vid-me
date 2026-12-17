@@ -10,14 +10,18 @@ import {
 import { renderCompositionFrame } from './engine/canvasRenderer';
 import {
   CROSSFADE_DURATION,
+  CalloutPosition,
+  END_BUFFER_SECONDS,
   FitMode,
   SubtitleMode,
+  SubtitleStyle,
   computeSceneMix,
   computeVideoPlayback,
   formatTimecode,
   parseKeywords,
   resolveSubtitles,
 } from './engine/timeline';
+import { ensureVideosReadyForRender } from './engine/videoReadiness';
 import {
   ActiveRecordingHandle,
   startCanvasAudioRecording,
@@ -39,39 +43,52 @@ import {
   VideoSceneSlot,
 } from './types/project';
 
-const DEFAULT_EMPTY_DURATION = 12;
+const DEFAULT_EMPTY_AUDIO_DURATION = 12;
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('media');
   const [slots, setSlots] = useState<VideoSceneSlot[]>(INITIAL_VIDEO_SLOTS);
   const [voiceover, setVoiceover] = useState<DecodedAudioAsset | null>(null);
   const [bgm, setBgm] = useState<DecodedAudioAsset | null>(null);
-  const [bgmVolume, setBgmVolume] = useState<number>(0.15); // Default 15% per spec
+  const [bgmVolume, setBgmVolume] = useState<number>(0.15);
   const [isLoadingAudio, setIsLoadingAudio] = useState<'voiceover' | 'bgm' | null>(null);
 
   const [subtitleMode, setSubtitleMode] = useState<SubtitleMode>('auto');
+  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>('clean');
   const [subtitleScript, setSubtitleScript] = useState<string>('');
   const [keywordsRaw, setKeywordsRaw] = useState<string>(DEMO_KEYWORDS);
   const [callouts, setCallouts] = useState<string[]>(['', '', '', '']);
+  const [calloutPosition, setCalloutPosition] = useState<CalloutPosition>('top-left');
+  const [enableAmbientParticles, setEnableAmbientParticles] = useState<boolean>(true);
 
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [activePreviewScene, setActivePreviewScene] = useState<number | null>(null);
+  const [isPreparingRender, setIsPreparingRender] = useState<boolean>(false);
   const [isRendering, setIsRendering] = useState<boolean>(false);
+  const [renderStatusText, setRenderStatusText] = useState<string | null>(null);
   const [renderProgress, setRenderProgress] = useState<number>(0);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [renderedOutput, setRenderedOutput] = useState<RenderedOutput | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRefs = useRef<(HTMLVideoElement | null)[]>([null, null, null, null]);
+  const frameCacheRefs = useRef<(HTMLCanvasElement | null)[]>([null, null, null, null]);
   const audioMixerRef = useRef<AudioMixerSession>(new AudioMixerSession());
   const recorderRef = useRef<ActiveRecordingHandle | null>(null);
   const rafRef = useRef<number | null>(null);
   const isPlayingRef = useRef<boolean>(false);
   const isRenderingRef = useRef<boolean>(false);
+  const isPreparingRef = useRef<boolean>(false);
   const currentTimeRef = useRef<number>(0);
 
-  // Master duration strictly follows Voiceover duration when available
-  const totalDuration = useMemo(() => {
+  // Initialize 4 offscreen frame caches once so uploaded videos never flash black mid-seek
+  useEffect(() => {
+    frameCacheRefs.current = Array.from({ length: 4 }, () => document.createElement('canvas'));
+  }, []);
+
+  // Base audio duration follows Voiceover; final video adds +0.8s buffer tail
+  const audioDuration = useMemo(() => {
     if (voiceover && voiceover.duration > 0.2) {
       return voiceover.duration;
     }
@@ -79,14 +96,18 @@ export default function App() {
     if (uploadedDurations.length > 0) {
       return Math.max(4, uploadedDurations.reduce((a, b) => a + b, 0));
     }
-    return DEFAULT_EMPTY_DURATION;
+    return DEFAULT_EMPTY_AUDIO_DURATION;
   }, [voiceover, slots]);
 
   const parsedKeywords = useMemo(() => parseKeywords(keywordsRaw), [keywordsRaw]);
 
-  const { subtitles: resolvedSubtitles, sceneRanges } = useMemo(
-    () => resolveSubtitles(subtitleScript, subtitleMode, totalDuration),
-    [subtitleScript, subtitleMode, totalDuration]
+  const {
+    subtitles: resolvedSubtitles,
+    sceneRanges,
+    totalVideoDuration: totalDuration,
+  } = useMemo(
+    () => resolveSubtitles(subtitleScript, subtitleMode, audioDuration, END_BUFFER_SECONDS),
+    [subtitleScript, subtitleMode, audioDuration]
   );
 
   // Keep latest render parameters accessible to animation frame loop without tearing down canvas
@@ -100,6 +121,9 @@ export default function App() {
     voiceover,
     bgm,
     bgmVolume,
+    subtitleStyle,
+    calloutPosition,
+    enableAmbientParticles,
   });
 
   useEffect(() => {
@@ -113,6 +137,9 @@ export default function App() {
       voiceover,
       bgm,
       bgmVolume,
+      subtitleStyle,
+      calloutPosition,
+      enableAmbientParticles,
     };
   }, [
     slots,
@@ -124,9 +151,11 @@ export default function App() {
     voiceover,
     bgm,
     bgmVolume,
+    subtitleStyle,
+    calloutPosition,
+    enableAmbientParticles,
   ]);
 
-  // Draw a single composite frame at a given timeline timestamp
   const drawAtTime = useCallback((timeSeconds: number) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -144,13 +173,16 @@ export default function App() {
         hasVideo: Boolean(slot.objectUrl),
         isDemo: slot.isDemo,
         callout: latest.callouts[idx] ?? '',
+        lastFrameCache: frameCacheRefs.current[idx],
       })),
       subtitles: latest.resolvedSubtitles,
       keywords: latest.parsedKeywords,
+      subtitleStyle: latest.subtitleStyle,
+      calloutPosition: latest.calloutPosition,
+      enableAmbientParticles: latest.enableAmbientParticles,
     });
   }, []);
 
-  // Synchronize HTMLVideoElements (always muted!) for real-time playback or seeking
   const syncVideosForTime = useCallback((timeSeconds: number, playing: boolean) => {
     const latest = stateRef.current;
     const mix = computeSceneMix(timeSeconds, latest.sceneRanges, CROSSFADE_DURATION);
@@ -160,11 +192,33 @@ export default function App() {
       activeIndices.add(mix.secondaryIndex);
     }
 
+    // Pre-warm the upcoming scene's video 0.35s before cross-dissolve so frame 0 is ready
+    const currentRange = latest.sceneRanges[mix.primaryIndex];
+    if (
+      playing &&
+      currentRange &&
+      mix.primaryIndex < latest.sceneRanges.length - 1 &&
+      currentRange.end - timeSeconds <= CROSSFADE_DURATION + 0.35
+    ) {
+      const nextIdx = mix.primaryIndex + 1;
+      const nextVideo = videoRefs.current[nextIdx];
+      if (nextVideo && latest.slots[nextIdx]?.objectUrl && !activeIndices.has(nextIdx)) {
+        nextVideo.muted = true;
+        nextVideo.volume = 0;
+        if (Math.abs(nextVideo.currentTime) > 0.08) {
+          try {
+            nextVideo.currentTime = 0;
+          } catch {
+            // ignore seek
+          }
+        }
+      }
+    }
+
     latest.slots.forEach((slot, idx) => {
       const video = videoRefs.current[idx];
       if (!video || !slot.objectUrl) return;
 
-      // Always keep original MP4 audio strictly muted
       if (!video.muted) video.muted = true;
       if (video.volume !== 0) video.volume = 0;
 
@@ -196,7 +250,7 @@ export default function App() {
         try {
           video.playbackRate = playbackRate;
         } catch {
-          // Ignore browser playbackRate bounds
+          // ignore bounds
         }
       }
 
@@ -206,7 +260,7 @@ export default function App() {
             try {
               video.currentTime = targetTime;
             } catch {
-              // ignore seek before metadata
+              // ignore
             }
           }
           video.play().catch(() => undefined);
@@ -214,7 +268,7 @@ export default function App() {
           try {
             video.currentTime = targetTime;
           } catch {
-            // ignore seek error
+            // ignore
           }
         }
       } else {
@@ -223,14 +277,14 @@ export default function App() {
           try {
             video.currentTime = targetTime;
           } catch {
-            // ignore seek error
+            // ignore
           }
         }
       }
     });
   }, []);
 
-  // Redraw canvas whenever non-playing state changes (edits to script, keywords, callouts, slots)
+  // Redraw canvas whenever edits occur while paused
   useEffect(() => {
     if (!isPlayingRef.current && !isRenderingRef.current) {
       syncVideosForTime(currentTimeRef.current, false);
@@ -243,16 +297,18 @@ export default function App() {
     parsedKeywords,
     callouts,
     totalDuration,
+    subtitleStyle,
+    calloutPosition,
+    enableAmbientParticles,
     drawAtTime,
     syncVideosForTime,
   ]);
 
-  // Live BGM volume slider updates Web Audio GainNode in real time during Preview
+  // Live BGM volume updates
   useEffect(() => {
     audioMixerRef.current.setBgmVolume(bgmVolume);
   }, [bgmVolume]);
 
-  // Stop any running preview playback or recording cleanly
   const stopPlayback = useCallback((pauseVideos = true) => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
@@ -261,6 +317,7 @@ export default function App() {
     audioMixerRef.current.stop();
     isPlayingRef.current = false;
     setIsPlaying(false);
+    setActivePreviewScene(null);
 
     if (pauseVideos) {
       videoRefs.current.forEach((v) => {
@@ -269,7 +326,6 @@ export default function App() {
     }
   }, []);
 
-  // Cleanup on unmount
   useEffect(() => {
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
@@ -278,7 +334,6 @@ export default function App() {
     };
   }, []);
 
-  // Check readiness before preview or render (no silent fake fallback)
   const validateProjectReady = useCallback((): string | null => {
     const hasAnyVideo = slots.some((s) => Boolean(s.objectUrl || s.isDemo));
     if (!voiceover && !hasAnyVideo) {
@@ -290,10 +345,9 @@ export default function App() {
     return null;
   }, [slots, voiceover]);
 
-  // Seek playhead when paused or scrubbing
   const handleSeek = useCallback(
     (seconds: number) => {
-      if (isRenderingRef.current) return;
+      if (isRenderingRef.current || isPreparingRef.current) return;
       const clamped = Math.max(0, Math.min(seconds, stateRef.current.totalDuration));
       if (isPlayingRef.current) {
         stopPlayback();
@@ -306,93 +360,127 @@ export default function App() {
     [drawAtTime, stopPlayback, syncVideosForTime]
   );
 
-  // Start or pause real-time Preview on the 9:16 canvas
+  // Shared preview runner supporting both Full Preview and Per-Scene Preview
+  const startPreviewRange = useCallback(
+    async (startOffset: number, endLimit: number, sceneIndex: number | null) => {
+      if (isRenderingRef.current || isPreparingRef.current) return;
+
+      const validationError = validateProjectReady();
+      if (validationError) {
+        setStatusError(validationError);
+        return;
+      }
+      setStatusError(null);
+      stopPlayback();
+
+      const latest = stateRef.current;
+      const safeStart = Math.max(0, Math.min(startOffset, latest.totalDuration));
+      const safeEnd = Math.max(safeStart + 0.1, Math.min(endLimit, latest.totalDuration));
+
+      currentTimeRef.current = safeStart;
+      setCurrentTime(safeStart);
+      setActivePreviewScene(sceneIndex);
+      syncVideosForTime(safeStart, false);
+      drawAtTime(safeStart);
+
+      try {
+        await audioMixerRef.current.start({
+          voiceover: latest.voiceover?.buffer ?? null,
+          bgm: latest.bgm?.buffer ?? null,
+          bgmVolume: latest.bgmVolume,
+          offsetSeconds: safeStart,
+          durationSeconds: safeEnd,
+          monitorSpeakers: true,
+          captureStream: false,
+        });
+      } catch {
+        // Headless fallback
+      }
+
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+      const wallStart = performance.now();
+      let lastDraw = 0;
+      let lastUiUpdate = 0;
+
+      const step = (now: number) => {
+        if (!isPlayingRef.current) return;
+        const elapsed = safeStart + (now - wallStart) / 1000;
+
+        if (elapsed >= safeEnd) {
+          currentTimeRef.current = safeEnd;
+          setCurrentTime(safeEnd);
+          syncVideosForTime(safeEnd, false);
+          drawAtTime(safeEnd);
+          stopPlayback();
+          return;
+        }
+
+        currentTimeRef.current = elapsed;
+
+        if (now - lastDraw >= 32) {
+          lastDraw = now;
+          syncVideosForTime(elapsed, true);
+          drawAtTime(elapsed);
+        }
+
+        if (now - lastUiUpdate >= 80) {
+          lastUiUpdate = now;
+          setCurrentTime(elapsed);
+        }
+
+        rafRef.current = requestAnimationFrame(step);
+      };
+
+      rafRef.current = requestAnimationFrame(step);
+    },
+    [drawAtTime, stopPlayback, syncVideosForTime, validateProjectReady]
+  );
+
   const handleTogglePlay = useCallback(async () => {
-    if (isRenderingRef.current) return;
+    if (isRenderingRef.current || isPreparingRef.current) return;
     if (isPlayingRef.current) {
       stopPlayback();
       return;
     }
-
-    const validationError = validateProjectReady();
-    if (validationError) {
-      setStatusError(validationError);
-      return;
-    }
-    setStatusError(null);
 
     const latest = stateRef.current;
     const startOffset =
       currentTimeRef.current >= latest.totalDuration - 0.08
         ? 0
         : currentTimeRef.current;
+    await startPreviewRange(startOffset, latest.totalDuration, null);
+  }, [startPreviewRange, stopPlayback]);
 
-    currentTimeRef.current = startOffset;
-    setCurrentTime(startOffset);
+  // Dedicated per-scene Preview button handler
+  const handlePreviewScene = useCallback(
+    async (sceneIndex: number) => {
+      if (isRenderingRef.current || isPreparingRef.current) return;
+      const range = stateRef.current.sceneRanges[sceneIndex];
+      if (!range) return;
 
-    try {
-      await audioMixerRef.current.start({
-        voiceover: latest.voiceover?.buffer ?? null,
-        bgm: latest.bgm?.buffer ?? null,
-        bgmVolume: latest.bgmVolume,
-        offsetSeconds: startOffset,
-        durationSeconds: latest.totalDuration,
-        monitorSpeakers: true,
-        captureStream: false,
-      });
-    } catch {
-      // Headless browsers without audio output device can still preview visual timeline
-    }
-
-    isPlayingRef.current = true;
-    setIsPlaying(true);
-    const wallStart = performance.now();
-    let lastDraw = 0;
-    let lastUiUpdate = 0;
-
-    const step = (now: number) => {
-      if (!isPlayingRef.current) return;
-      const elapsed = startOffset + (now - wallStart) / 1000;
-      const duration = stateRef.current.totalDuration;
-
-      if (elapsed >= duration) {
-        currentTimeRef.current = duration;
-        setCurrentTime(duration);
-        syncVideosForTime(duration, false);
-        drawAtTime(duration);
+      // Toggle off if already previewing this exact scene
+      if (isPlayingRef.current && activePreviewScene === sceneIndex) {
         stopPlayback();
         return;
       }
 
-      currentTimeRef.current = elapsed;
-
-      // Pace 1080x1920 canvas redraws at ~30fps to prevent main-thread saturation
-      if (now - lastDraw >= 32) {
-        lastDraw = now;
-        syncVideosForTime(elapsed, true);
-        drawAtTime(elapsed);
-      }
-
-      if (now - lastUiUpdate >= 80) {
-        lastUiUpdate = now;
-        setCurrentTime(elapsed);
-      }
-
-      rafRef.current = requestAnimationFrame(step);
-    };
-
-    rafRef.current = requestAnimationFrame(step);
-  }, [drawAtTime, stopPlayback, syncVideosForTime, validateProjectReady]);
+      await startPreviewRange(range.start, range.end, sceneIndex);
+    },
+    [activePreviewScene, startPreviewRange, stopPlayback]
+  );
 
   const handleRestart = useCallback(() => {
     handleSeek(0);
   }, [handleSeek]);
 
-  // Cancel an active MediaRecorder render
   const handleCancelRender = useCallback(() => {
-    if (!isRenderingRef.current) return;
+    if (!isRenderingRef.current && !isPreparingRef.current) return;
+    isPreparingRef.current = false;
     isRenderingRef.current = false;
+    setIsPreparingRender(false);
     setIsRendering(false);
+    setRenderStatusText(null);
     setRenderProgress(0);
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
@@ -410,9 +498,9 @@ export default function App() {
     });
   }, []);
 
-  // Render full 1080x1920 video + Web Audio mixed VO+BGM with MediaRecorder and auto-download
+  // Render full 1080x1920 video with mandatory readyState >= 3 + seek(0) gate & +0.8s tail buffer
   const handleStartRender = useCallback(async () => {
-    if (isRenderingRef.current) return;
+    if (isRenderingRef.current || isPreparingRef.current) return;
 
     const validationError = validateProjectReady();
     if (validationError) {
@@ -430,9 +518,38 @@ export default function App() {
     stopPlayback();
 
     const latest = stateRef.current;
-    const duration = latest.totalDuration;
+    const duration = latest.totalDuration; // includes +0.8s end buffer
 
-    // Reset playhead and draw frame 0 before starting captureStream
+    // Step 1: Wait until all uploaded MP4 slots reach readyState >= 3 & seek to 0.0s
+    isPreparingRef.current = true;
+    setIsPreparingRender(true);
+    setRenderStatusText('Memeriksa kesiapan video (readyState >= 3)...');
+
+    try {
+      await ensureVideosReadyForRender(
+        videoRefs.current,
+        latest.slots.map((s) => Boolean(s.objectUrl)),
+        (label) => setRenderStatusText(label)
+      );
+    } catch (err) {
+      isPreparingRef.current = false;
+      setIsPreparingRender(false);
+      setRenderStatusText(null);
+      setStatusError(
+        err instanceof Error
+          ? err.message
+          : 'Salah satu klip video belum siap direkam. Coba unggah ulang video MP4 Anda.'
+      );
+      return;
+    }
+
+    // Abort if user clicked Cancel while preparing
+    if (!isPreparingRef.current) return;
+    isPreparingRef.current = false;
+    setIsPreparingRender(false);
+    setRenderStatusText(null);
+
+    // Draw primed frame 0 onto canvas before starting MediaRecorder captureStream
     currentTimeRef.current = 0;
     setCurrentTime(0);
     setRenderProgress(0);
@@ -539,31 +656,39 @@ export default function App() {
     }
   }, [drawAtTime, renderedOutput, stopPlayback, syncVideosForTime, validateProjectReady]);
 
-  // Upload MP4 video into scene slot 0..3
-  const handleUploadVideo = useCallback(
-    (sceneIndex: number, file: File) => {
-      setStatusError(null);
-      const objectUrl = URL.createObjectURL(file);
+  const handleUploadVideo = useCallback((sceneIndex: number, file: File) => {
+    setStatusError(null);
+    const objectUrl = URL.createObjectURL(file);
 
-      setSlots((prev) =>
-        prev.map((slot) => {
-          if (slot.index !== sceneIndex) return slot;
-          if (slot.objectUrl) URL.revokeObjectURL(slot.objectUrl);
-          return {
-            ...slot,
-            fileName: file.name,
-            objectUrl,
-            duration: 0,
-            isDemo: false,
-            demoTitle: undefined,
-          };
-        })
-      );
-    },
-    []
-  );
+    // Clear stale frame cache for this slot
+    const cache = frameCacheRefs.current[sceneIndex];
+    if (cache) {
+      cache.width = 0;
+      cache.height = 0;
+    }
+
+    setSlots((prev) =>
+      prev.map((slot) => {
+        if (slot.index !== sceneIndex) return slot;
+        if (slot.objectUrl) URL.revokeObjectURL(slot.objectUrl);
+        return {
+          ...slot,
+          fileName: file.name,
+          objectUrl,
+          duration: 0,
+          isDemo: false,
+          demoTitle: undefined,
+        };
+      })
+    );
+  }, []);
 
   const handleRemoveVideo = useCallback((sceneIndex: number) => {
+    const cache = frameCacheRefs.current[sceneIndex];
+    if (cache) {
+      cache.width = 0;
+      cache.height = 0;
+    }
     setSlots((prev) =>
       prev.map((slot) => {
         if (slot.index !== sceneIndex) return slot;
@@ -633,9 +758,8 @@ export default function App() {
     });
   }, []);
 
-  // Load complete interactive Petrichor demo project with real synthesized WAV Voiceover + BGM
   const handleLoadDemo = useCallback(async () => {
-    if (isRenderingRef.current) return;
+    if (isRenderingRef.current || isPreparingRef.current) return;
     stopPlayback();
     setStatusError(null);
     setIsLoadingAudio('voiceover');
@@ -673,11 +797,15 @@ export default function App() {
 
       setBgmVolume(0.15);
       setSubtitleMode('auto');
+      setSubtitleStyle('clean');
       setSubtitleScript(DEMO_SUBTITLE_AUTO);
       setKeywordsRaw(DEMO_KEYWORDS);
       setCallouts([...DEMO_CALLOUTS]);
-      currentTimeRef.current = 0;
-      setCurrentTime(0);
+      setCalloutPosition('top-left');
+      setEnableAmbientParticles(true);
+      // Park initially at 0.45s so user immediately sees settled glassmorphism badge & crisp chunked subtitle
+      currentTimeRef.current = 0.45;
+      setCurrentTime(0.45);
     } catch {
       setStatusError('Gagal menyiapkan proyek demo audio di browser ini.');
     } finally {
@@ -686,7 +814,7 @@ export default function App() {
   }, [stopPlayback]);
 
   const handleResetProject = useCallback(() => {
-    if (isRenderingRef.current) return;
+    if (isRenderingRef.current || isPreparingRef.current) return;
     stopPlayback();
     setStatusError(null);
     setSlots((prev) => {
@@ -723,6 +851,8 @@ export default function App() {
       callouts.some((c) => c.trim())
   );
 
+  const isBusyRender = isPreparingRender || isRendering;
+
   return (
     <div className="min-h-screen bg-[#0D0F12] text-[#F4F5F7] flex flex-col">
       {/* Offscreen muted HTMLVideoElement pool for the 4 MP4 slots */}
@@ -747,6 +877,11 @@ export default function App() {
                   item.index === slot.index ? { ...item, duration: dur } : item
                 )
               );
+            }}
+            onLoadedData={() => {
+              if (!isPlayingRef.current && !isRenderingRef.current) {
+                drawAtTime(currentTimeRef.current);
+              }
             }}
             onSeeked={() => {
               if (!isPlayingRef.current && !isRenderingRef.current) {
@@ -820,15 +955,17 @@ export default function App() {
           <div className="shrink-0">
             <button
               type="button"
-              disabled={isRendering}
+              disabled={isBusyRender}
               onClick={handleStartRender}
               className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs sm:text-sm font-bold bg-[#FACC15] hover:bg-[#EAB308] text-[#0D0F12] transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <Download className="w-4 h-4" />
               <span>
-                {isRendering
-                  ? `Merender ${Math.round(renderProgress)}%`
-                  : 'Render & Download'}
+                {isPreparingRender
+                  ? 'Menyiapkan...'
+                  : isRendering
+                    ? `Merender ${Math.round(renderProgress)}%`
+                    : 'Render & Download'}
               </span>
             </button>
           </div>
@@ -846,18 +983,18 @@ export default function App() {
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#94A0B4] mt-1.5 font-mono tabular-nums">
               <span>1080×1920</span>
               <span aria-hidden="true">·</span>
-              <span>Cross-fade 0,4 dtk</span>
+              <span>Cross-dissolve 0,5 dtk</span>
               <span aria-hidden="true">·</span>
-              <span>Durasi {formatTimecode(totalDuration)}</span>
+              <span>Ken Burns 1,06×</span>
               <span aria-hidden="true">·</span>
-              <span>Proses 100% di browser</span>
+              <span>Durasi {formatTimecode(totalDuration)} (+0,8 dtk)</span>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
-              disabled={isRendering}
+              disabled={isBusyRender}
               onClick={handleLoadDemo}
               className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#1D222B] hover:bg-[#252C38] text-[#FACC15] border border-[#FACC15]/30 transition-colors disabled:opacity-50 whitespace-nowrap"
             >
@@ -868,7 +1005,7 @@ export default function App() {
             {hasAnyContent && (
               <button
                 type="button"
-                disabled={isRendering}
+                disabled={isBusyRender}
                 onClick={handleResetProject}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#15181E] hover:bg-[#1D222B] text-[#94A0B4] hover:text-[#F4F5F7] border border-white/[0.08] transition-colors disabled:opacity-50 whitespace-nowrap"
               >
@@ -879,11 +1016,11 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile Tab Selector (visible below md breakpoint) */}
+        {/* Mobile Tab Selector */}
         <div
           role="tablist"
           aria-label="Navigasi panel editor seluler"
-          className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#15181E] border border-white/[0.08] mb-6 md:hidden"
+          className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#15181E] border border-white/[0.08] mb-5 md:hidden"
         >
           <button
             type="button"
@@ -937,28 +1074,35 @@ export default function App() {
                 voiceover={voiceover}
                 bgm={bgm}
                 bgmVolume={bgmVolume}
+                enableAmbientParticles={enableAmbientParticles}
                 isLoadingAudio={isLoadingAudio}
+                activePreviewScene={activePreviewScene}
+                isRendering={isBusyRender}
                 onUploadVideo={handleUploadVideo}
                 onRemoveVideo={handleRemoveVideo}
                 onChangeFitMode={handleChangeFitMode}
                 onSelectSceneTime={handleSeek}
+                onPreviewScene={handlePreviewScene}
                 onUploadVoiceover={handleUploadVoiceover}
                 onRemoveVoiceover={handleRemoveVoiceover}
                 onUploadBgm={handleUploadBgm}
                 onRemoveBgm={handleRemoveBgm}
                 onChangeBgmVolume={setBgmVolume}
+                onToggleAmbientParticles={setEnableAmbientParticles}
               />
             )}
 
             {activeTab === 'subtitle' && (
               <SubtitleEditorPanel
                 subtitleMode={subtitleMode}
+                subtitleStyle={subtitleStyle}
                 subtitleScript={subtitleScript}
                 keywordsRaw={keywordsRaw}
                 parsedKeywords={parsedKeywords}
                 resolvedSubtitles={resolvedSubtitles}
                 activeTime={currentTime}
                 onChangeSubtitleMode={setSubtitleMode}
+                onChangeSubtitleStyle={setSubtitleStyle}
                 onChangeSubtitleScript={setSubtitleScript}
                 onChangeKeywordsRaw={setKeywordsRaw}
                 onInsertTimedTemplate={() => setSubtitleScript(DEMO_SUBTITLE_TIMED)}
@@ -969,13 +1113,18 @@ export default function App() {
             {activeTab === 'callout' && (
               <CalloutPanel
                 callouts={callouts}
+                calloutPosition={calloutPosition}
                 sceneRanges={sceneRanges}
+                activePreviewScene={activePreviewScene}
+                isRendering={isBusyRender}
                 onChangeCallout={(sceneIndex, value) =>
                   setCallouts((prev) =>
                     prev.map((item, idx) => (idx === sceneIndex ? value : item))
                   )
                 }
+                onChangeCalloutPosition={setCalloutPosition}
                 onInspectScene={handleSeek}
+                onPreviewScene={handlePreviewScene}
               />
             )}
           </div>
@@ -988,11 +1137,15 @@ export default function App() {
               totalDuration={totalDuration}
               sceneRanges={sceneRanges}
               isPlaying={isPlaying}
+              activePreviewScene={activePreviewScene}
+              isPreparingRender={isPreparingRender}
               isRendering={isRendering}
+              renderStatusText={renderStatusText}
               renderProgress={renderProgress}
               statusError={statusError}
               renderedOutput={renderedOutput}
               onTogglePlay={handleTogglePlay}
+              onPreviewScene={handlePreviewScene}
               onRestart={handleRestart}
               onSeek={handleSeek}
               onStartRender={handleStartRender}

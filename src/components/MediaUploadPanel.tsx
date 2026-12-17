@@ -1,5 +1,5 @@
 import React from 'react';
-import { Film, Mic, Music, Trash2, Upload, Volume2, VolumeX } from 'lucide-react';
+import { Film, Mic, Music, Play, Trash2, Upload, Volume2, VolumeX } from 'lucide-react';
 import { DecodedAudioAsset } from '../engine/audioEngine';
 import { FitMode, SceneRange, formatTimecode } from '../engine/timeline';
 import { VideoSceneSlot } from '../types/project';
@@ -10,16 +10,21 @@ interface MediaUploadPanelProps {
   voiceover: DecodedAudioAsset | null;
   bgm: DecodedAudioAsset | null;
   bgmVolume: number;
+  enableAmbientParticles: boolean;
   isLoadingAudio: 'voiceover' | 'bgm' | null;
+  activePreviewScene: number | null;
+  isRendering: boolean;
   onUploadVideo: (sceneIndex: number, file: File) => void;
   onRemoveVideo: (sceneIndex: number) => void;
   onChangeFitMode: (sceneIndex: number, mode: FitMode) => void;
   onSelectSceneTime: (seconds: number) => void;
+  onPreviewScene: (sceneIndex: number) => void;
   onUploadVoiceover: (file: File) => void;
   onRemoveVoiceover: () => void;
   onUploadBgm: (file: File) => void;
   onRemoveBgm: () => void;
   onChangeBgmVolume: (volume: number) => void;
+  onToggleAmbientParticles: (enabled: boolean) => void;
 }
 
 export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
@@ -28,24 +33,29 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
   voiceover,
   bgm,
   bgmVolume,
+  enableAmbientParticles,
   isLoadingAudio,
+  activePreviewScene,
+  isRendering,
   onUploadVideo,
   onRemoveVideo,
   onChangeFitMode,
   onSelectSceneTime,
+  onPreviewScene,
   onUploadVoiceover,
   onRemoveVoiceover,
   onUploadBgm,
   onRemoveBgm,
   onChangeBgmVolume,
+  onToggleAmbientParticles,
 }) => {
   const bgmPercent = Math.round(bgmVolume * 100);
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       {/* 4 Video Scene Slots */}
       <section aria-labelledby="video-slots-heading">
-        <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3.5">
           <div>
             <h2
               id="video-slots-heading"
@@ -54,7 +64,7 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
               Klip Video Adegan (4 Slot MP4)
             </h2>
             <p className="text-xs text-[#94A0B4] mt-1">
-              Audio asli setiap klip dibisukan otomatis. Transisi cross-fade 0,4 detik diterapkan antar-adegan.
+              Audio asli dibisukan otomatis · Cross-dissolve 0,5 dtk + zoom halus Ken Burns (1,00–1,06×).
             </p>
           </div>
           <span className="text-xs font-mono tabular-nums text-[#94A0B4]">
@@ -62,16 +72,17 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {slots.map((slot) => {
             const range = sceneRanges[slot.index];
             const hasMedia = Boolean(slot.objectUrl || slot.isDemo);
+            const isPreviewingThis = activePreviewScene === slot.index;
             const inputId = `video-upload-slot-${slot.index}`;
 
             return (
               <div
                 key={slot.index}
-                className="bg-[#15181E] border border-white/[0.08] rounded-xl p-4 flex flex-col justify-between gap-3.5 transition-colors hover:border-white/[0.14]"
+                className="bg-[#15181E] border border-white/[0.08] rounded-xl p-4 flex flex-col justify-between gap-3 transition-colors hover:border-white/[0.14]"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -98,23 +109,41 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
                     </p>
                   </div>
 
-                  {hasMedia && (
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
-                      onClick={() => onRemoveVideo(slot.index)}
-                      aria-label={`Hapus video ${slot.label}`}
-                      className="p-2 rounded-lg text-[#94A0B4] hover:text-rose-400 hover:bg-white/[0.05] transition-colors shrink-0"
+                      disabled={isRendering}
+                      onClick={() => onPreviewScene(slot.index)}
+                      aria-label={`Preview ${slot.label}`}
+                      title={`Putar pratinjau ${slot.label}`}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap disabled:opacity-50 ${
+                        isPreviewingThis
+                          ? 'bg-[#FACC15] text-[#0D0F12] border-[#FACC15] font-semibold'
+                          : 'bg-[#1D222B] hover:bg-[#252B37] text-[#F4F5F7] border-white/[0.08]'
+                      }`}
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Play className="w-3 h-3" />
+                      <span>Preview</span>
                     </button>
-                  )}
+
+                    {hasMedia && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveVideo(slot.index)}
+                        aria-label={`Hapus video ${slot.label}`}
+                        className="p-1.5 rounded-lg text-[#94A0B4] hover:text-rose-400 hover:bg-white/[0.05] transition-colors shrink-0"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Upload trigger + metadata */}
                 <div className="flex items-center justify-between gap-3">
                   <label
                     htmlFor={inputId}
-                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#1D222B] hover:bg-[#252B37] text-[#F4F5F7] border border-white/[0.08] cursor-pointer transition-colors whitespace-nowrap shrink-0 focus-within:ring-2 focus-within:ring-[#FACC15]/50"
+                    className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1D222B] hover:bg-[#252B37] text-[#F4F5F7] border border-white/[0.08] cursor-pointer transition-colors whitespace-nowrap shrink-0 focus-within:ring-2 focus-within:ring-[#FACC15]/50"
                   >
                     {hasMedia ? (
                       <Film className="w-3.5 h-3.5 text-[#FACC15]" />
@@ -146,7 +175,7 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
                   </div>
                 </div>
 
-                {/* Fit mode selector (playbackRate vs loop) */}
+                {/* Fit mode selector */}
                 <div className="pt-2.5 border-t border-white/[0.06] flex items-center justify-between gap-2">
                   <span className="text-xs text-[#94A0B4]">Penyesuaian durasi</span>
                   <div
@@ -184,23 +213,23 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
         </div>
       </section>
 
-      {/* Audio Tracks Section */}
-      <section aria-labelledby="audio-tracks-heading" className="pt-2 border-t border-white/[0.08]">
-        <div className="mb-4">
+      {/* Audio Tracks + Ambient Overlay Section */}
+      <section aria-labelledby="audio-tracks-heading" className="pt-4 border-t border-white/[0.08] space-y-4">
+        <div>
           <h2
             id="audio-tracks-heading"
             className="text-base font-semibold text-[#F4F5F7] tracking-tight"
           >
-            Trek Audio (Voiceover & Musik Latar)
+            Trek Audio & Atmosfer Visual
           </h2>
           <p className="text-xs text-[#94A0B4] mt-1">
-            Durasi akhir video mengikuti durasi Voiceover. Musik latar diputar paralel dan di-loop otomatis.
+            Buffer +0,8 detik otomatis ditambahkan setelah Voiceover agar kata terakhir tidak terpotong.
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {/* Voiceover Slot */}
-          <div className="bg-[#15181E] border border-white/[0.08] rounded-xl p-4 flex flex-col justify-between gap-4">
+          <div className="bg-[#15181E] border border-white/[0.08] rounded-xl p-4 flex flex-col justify-between gap-3.5">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-[#F4F5F7]">
@@ -222,7 +251,7 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
                   type="button"
                   onClick={onRemoveVoiceover}
                   aria-label="Hapus audio Voiceover"
-                  className="p-2 rounded-lg text-[#94A0B4] hover:text-rose-400 hover:bg-white/[0.05] transition-colors shrink-0"
+                  className="p-1.5 rounded-lg text-[#94A0B4] hover:text-rose-400 hover:bg-white/[0.05] transition-colors shrink-0"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -232,7 +261,7 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
             <div className="flex items-center justify-between gap-3">
               <label
                 htmlFor="voiceover-upload-input"
-                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#1D222B] hover:bg-[#252B37] text-[#F4F5F7] border border-white/[0.08] cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1D222B] hover:bg-[#252B37] text-[#F4F5F7] border border-white/[0.08] cursor-pointer transition-colors whitespace-nowrap shrink-0"
               >
                 <Mic className="w-3.5 h-3.5 text-[#FACC15]" />
                 <span>{voiceover ? 'Ganti Voiceover' : 'Unggah Voiceover'}</span>
@@ -252,20 +281,20 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
               </label>
 
               <span className="text-xs font-mono tabular-nums text-[#F4F5F7] whitespace-nowrap">
-                {voiceover ? formatTimecode(voiceover.duration) : '00:00.0'}
+                {voiceover ? `${formatTimecode(voiceover.duration)} (+0.8s)` : '00:00.0'}
               </span>
             </div>
 
             <div className="pt-2.5 border-t border-white/[0.06] flex items-center justify-between text-xs">
-              <span className="text-[#94A0B4]">Master durasi 4 adegan</span>
+              <span className="text-[#94A0B4]">Buffer akhir anti-potong</span>
               <span className="font-mono tabular-nums text-[#C8D0DC]">
-                {voiceover ? 'Aktif (100%)' : 'Menunggu audio'}
+                {voiceover ? '+0,8 dtk aktif' : 'Menunggu audio'}
               </span>
             </div>
           </div>
 
           {/* BGM Slot + Volume Slider */}
-          <div className="bg-[#15181E] border border-white/[0.08] rounded-xl p-4 flex flex-col justify-between gap-4">
+          <div className="bg-[#15181E] border border-white/[0.08] rounded-xl p-4 flex flex-col justify-between gap-3.5">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-[#F4F5F7]">
@@ -287,7 +316,7 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
                   type="button"
                   onClick={onRemoveBgm}
                   aria-label="Hapus audio Musik Latar"
-                  className="p-2 rounded-lg text-[#94A0B4] hover:text-rose-400 hover:bg-white/[0.05] transition-colors shrink-0"
+                  className="p-1.5 rounded-lg text-[#94A0B4] hover:text-rose-400 hover:bg-white/[0.05] transition-colors shrink-0"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -297,7 +326,7 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
             <div className="flex items-center justify-between gap-3">
               <label
                 htmlFor="bgm-upload-input"
-                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#1D222B] hover:bg-[#252B37] text-[#F4F5F7] border border-white/[0.08] cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1D222B] hover:bg-[#252B37] text-[#F4F5F7] border border-white/[0.08] cursor-pointer transition-colors whitespace-nowrap shrink-0"
               >
                 <Music className="w-3.5 h-3.5 text-[#FACC15]" />
                 <span>{bgm ? 'Ganti BGM' : 'Unggah BGM'}</span>
@@ -322,7 +351,7 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
             </div>
 
             {/* Volume Slider (default 15%) */}
-            <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
+            <div className="pt-2.5 border-t border-white/[0.06] space-y-1.5">
               <div className="flex items-center justify-between text-xs">
                 <label
                   htmlFor="bgm-volume-slider"
@@ -353,6 +382,47 @@ export const MediaUploadPanel: React.FC<MediaUploadPanelProps> = ({
                 className="studio-slider w-full"
               />
             </div>
+          </div>
+        </div>
+
+        {/* Continuous Ambient Bokeh / Dust Overlay Toggle */}
+        <div className="bg-[#15181E] border border-white/[0.08] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-semibold text-[#F4F5F7]">
+              Partikel Debu & Bokeh Melayang
+            </p>
+            <p className="text-xs text-[#94A0B4] mt-0.5">
+              Overlay atmosfer tipis yang mengalir kontinu di atas keempat adegan agar visual terasa menyatu.
+            </p>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Partikel Bokeh Halus"
+            className="inline-flex items-center p-0.5 rounded-lg bg-[#0D0F12] border border-white/[0.08] shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => onToggleAmbientParticles(true)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                enableAmbientParticles
+                  ? 'bg-[#FACC15] text-[#0D0F12] font-semibold'
+                  : 'text-[#94A0B4] hover:text-[#F4F5F7]'
+              }`}
+            >
+              Aktif
+            </button>
+            <button
+              type="button"
+              onClick={() => onToggleAmbientParticles(false)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                !enableAmbientParticles
+                  ? 'bg-[#252B37] text-[#F4F5F7] font-semibold'
+                  : 'text-[#94A0B4] hover:text-[#F4F5F7]'
+              }`}
+            >
+              Nonaktif
+            </button>
           </div>
         </div>
       </section>

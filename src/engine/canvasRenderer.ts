@@ -2,10 +2,17 @@ import {
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
   CROSSFADE_DURATION,
+  CalloutPosition,
+  END_BUFFER_SECONDS,
+  KenBurnsTransform,
   SceneRange,
   SubtitleEntry,
+  SubtitleStyle,
   SubtitleToken,
+  computeBadgeSlideIn,
+  computeKenBurnsTransform,
   computeSceneMix,
+  computeSubtitlePopIn,
   getActiveSubtitle,
   tokenizeSubtitleLine,
 } from './timeline';
@@ -16,6 +23,7 @@ export interface RenderSlotVisual {
   hasVideo: boolean;
   isDemo: boolean;
   callout: string;
+  lastFrameCache?: HTMLCanvasElement | null;
 }
 
 export interface FrameRenderContext {
@@ -25,58 +33,119 @@ export interface FrameRenderContext {
   slots: RenderSlotVisual[];
   subtitles: SubtitleEntry[];
   keywords: string[];
+  subtitleStyle: SubtitleStyle;
+  calloutPosition: CalloutPosition;
+  enableAmbientParticles: boolean;
 }
 
 /**
- * Draw an HTMLVideoElement covering the full 1080x1920 frame while maintaining
- * original aspect ratio (center-cropped cover fit).
+ * Draw an HTMLVideoElement (or cached valid frame) covering 1080x1920 with smooth
+ * Ken Burns zoom (1.00 -> 1.06) and gentle pan. Never flashes a black frame if a
+ * video temporarily buffers mid-seek by falling back to the slot's last decoded frame.
  */
-function drawVideoCover(
+function drawVideoCoverWithKenBurns(
   ctx: CanvasRenderingContext2D,
-  video: HTMLVideoElement
+  slot: RenderSlotVisual,
+  kb: KenBurnsTransform
 ): boolean {
-  if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+  const video = slot.videoEl;
+  const videoReady =
+    Boolean(video) &&
+    video!.readyState >= 2 &&
+    video!.videoWidth > 0 &&
+    video!.videoHeight > 0;
+
+  let source: CanvasImageSource | null = null;
+  let swSource = 0;
+  let shSource = 0;
+
+  if (videoReady && video) {
+    source = video;
+    swSource = video.videoWidth;
+    shSource = video.videoHeight;
+
+    // Cache valid decoded frame so transient mid-video seeks never flash black
+    if (slot.lastFrameCache) {
+      if (
+        slot.lastFrameCache.width !== video.videoWidth ||
+        slot.lastFrameCache.height !== video.videoHeight
+      ) {
+        slot.lastFrameCache.width = video.videoWidth;
+        slot.lastFrameCache.height = video.videoHeight;
+      }
+      const cacheCtx = slot.lastFrameCache.getContext('2d');
+      if (cacheCtx) {
+        cacheCtx.drawImage(video, 0, 0);
+      }
+    }
+  } else if (
+    slot.lastFrameCache &&
+    slot.lastFrameCache.width > 0 &&
+    slot.lastFrameCache.height > 0
+  ) {
+    source = slot.lastFrameCache;
+    swSource = slot.lastFrameCache.width;
+    shSource = slot.lastFrameCache.height;
+  }
+
+  if (!source || swSource === 0 || shSource === 0) {
     return false;
   }
 
-  const vw = video.videoWidth;
-  const vh = video.videoHeight;
   const targetRatio = CANVAS_WIDTH / CANVAS_HEIGHT;
-  const videoRatio = vw / vh;
+  const sourceRatio = swSource / shSource;
 
   let sx = 0;
   let sy = 0;
-  let sw = vw;
-  let sh = vh;
+  let sw = swSource;
+  let sh = shSource;
 
-  if (videoRatio > targetRatio) {
-    // Video is wider than 9:16 -> crop left/right
-    sw = vh * targetRatio;
-    sx = (vw - sw) / 2;
+  if (sourceRatio > targetRatio) {
+    sw = shSource * targetRatio;
+    sx = (swSource - sw) / 2;
   } else {
-    // Video is taller -> crop top/bottom
-    sh = vw / targetRatio;
-    sy = (vh - sh) / 2;
+    sh = swSource / targetRatio;
+    sy = (shSource - sh) / 2;
   }
 
-  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+  ctx.save();
+  ctx.translate(CANVAS_WIDTH / 2 + kb.panX, CANVAS_HEIGHT / 2 + kb.panY);
+  ctx.scale(kb.scale, kb.scale);
+  ctx.drawImage(
+    source,
+    sx,
+    sy,
+    sw,
+    sh,
+    -CANVAS_WIDTH / 2,
+    -CANVAS_HEIGHT / 2,
+    CANVAS_WIDTH,
+    CANVAS_HEIGHT
+  );
+  ctx.restore();
   return true;
 }
 
 /**
  * High-resolution animated procedural canvas scenes for Demo Mode (Petrichor science story),
- * rendered natively at 1080x1920 so Preview & MediaRecorder export look crisp without needing external files.
+ * rendered with Ken Burns camera zoom so motion feels continuous and organic.
  */
 function drawDemoScene(
   ctx: CanvasRenderingContext2D,
   sceneIndex: number,
-  localTime: number
+  localTime: number,
+  kb: KenBurnsTransform
 ): void {
   const w = CANVAS_WIDTH;
   const h = CANVAS_HEIGHT;
 
+  ctx.save();
+  ctx.translate(w / 2 + kb.panX, h / 2 + kb.panY);
+  ctx.scale(kb.scale, kb.scale);
+  ctx.translate(-w / 2, -h / 2);
+
   if (sceneIndex === 0) {
-    // Adegan 1: Hujan Pertama — deep twilight sky + diagonal falling rain streaks + soil splash rings
+    // Adegan 1: Minyak Tanaman & Geosmin — twilight rainfall & wet soil ripples
     const sky = ctx.createLinearGradient(0, 0, 0, h);
     sky.addColorStop(0, '#0B1320');
     sky.addColorStop(0.55, '#16253A');
@@ -85,7 +154,6 @@ function drawDemoScene(
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, w, h);
 
-    // Soft atmospheric moonlight disc (flat alpha rings for instant CPU draw)
     ctx.fillStyle = 'rgba(186, 215, 255, 0.08)';
     ctx.beginPath();
     ctx.arc(w * 0.72, h * 0.22, 320, 0, Math.PI * 2);
@@ -95,7 +163,6 @@ function drawDemoScene(
     ctx.arc(w * 0.72, h * 0.22, 160, 0, Math.PI * 2);
     ctx.fill();
 
-    // Animated rainfall streaks batched into single path
     ctx.strokeStyle = 'rgba(203, 224, 255, 0.45)';
     ctx.lineCap = 'round';
     ctx.lineWidth = 3;
@@ -111,7 +178,6 @@ function drawDemoScene(
     }
     ctx.stroke();
 
-    // Wet ground ripples
     ctx.lineWidth = 3;
     for (let r = 0; r < 5; r++) {
       const cycle = (localTime * 0.9 + r * 0.37) % 1;
@@ -123,7 +189,7 @@ function drawDemoScene(
       ctx.stroke();
     }
   } else if (sceneIndex === 1) {
-    // Adegan 2: Bakteri Tanah & Geosmin — rich organic macro soil cross-section & amber molecule nodes
+    // Adegan 2: Gelembung Udara Mikro — rich macro soil & molecular amber rings
     const bg = ctx.createLinearGradient(0, 0, w, h);
     bg.addColorStop(0, '#171412');
     bg.addColorStop(0.5, '#251D17');
@@ -131,7 +197,6 @@ function drawDemoScene(
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle organic cellular rings (lightweight layered alpha fills)
     for (let i = 0; i < 14; i++) {
       const cx = ((i * 211) % (w - 140)) + 70;
       const cy = ((i * 337) % (h - 520)) + 180;
@@ -151,9 +216,8 @@ function drawDemoScene(
       ctx.stroke();
     }
 
-    // Central schematic Geosmin molecular ring diagram
     const centerX = w / 2;
-    const centerY = h * 0.43;
+    const centerY = h * 0.44;
     const rot = localTime * 0.35;
     ctx.save();
     ctx.translate(centerX, centerY);
@@ -175,7 +239,7 @@ function drawDemoScene(
     }
     ctx.restore();
   } else if (sceneIndex === 2) {
-    // Adegan 3: Proses Aerosol — rising glowing micro-bubbles bursting upward from porous surface
+    // Adegan 3: Semprotan Aerosol — rising micro-droplets bursting into air
     const bg = ctx.createLinearGradient(0, 0, 0, h);
     bg.addColorStop(0, '#0D1E26');
     bg.addColorStop(0.55, '#13313B');
@@ -183,7 +247,6 @@ function drawDemoScene(
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    // Rising aerosol droplets
     for (let i = 0; i < 34; i++) {
       const x = ((i * 139) % (w - 120)) + 60 + Math.sin(localTime * 2 + i) * 32;
       const travel = (localTime * (160 + (i % 5) * 45) + i * 95) % (h * 0.82);
@@ -200,7 +263,6 @@ function drawDemoScene(
       ctx.fill();
     }
 
-    // Expanding air-wave arcs
     ctx.lineWidth = 4;
     for (let a = 0; a < 4; a++) {
       const phase = (localTime * 0.6 + a * 0.25) % 1;
@@ -210,7 +272,7 @@ function drawDemoScene(
       ctx.stroke();
     }
   } else {
-    // Adegan 4: Fakta Sains — serene emerald forest mist clearing after rainfall
+    // Adegan 4: Indra Penciuman — sunlit forest breeze after rainfall
     const bg = ctx.createLinearGradient(0, 0, 0, h);
     bg.addColorStop(0, '#10211B');
     bg.addColorStop(0.5, '#18342A');
@@ -218,7 +280,6 @@ function drawDemoScene(
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    // Soft sunbeam rays sweeping gently
     ctx.fillStyle = 'rgba(250, 204, 21, 0.08)';
     for (let r = 0; r < 4; r++) {
       const sway = Math.sin(localTime * 0.8 + r) * 45;
@@ -231,7 +292,6 @@ function drawDemoScene(
       ctx.fill();
     }
 
-    // Floating atmospheric mist particles
     ctx.fillStyle = 'rgba(236, 253, 245, 0.24)';
     for (let i = 0; i < 24; i++) {
       const px = ((i * 173 + localTime * 45) % (w + 80)) - 40;
@@ -241,6 +301,8 @@ function drawDemoScene(
       ctx.fill();
     }
   }
+
+  ctx.restore();
 }
 
 /**
@@ -253,7 +315,6 @@ function drawEmptySlotScene(ctx: CanvasRenderingContext2D, sceneIndex: number): 
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
 
-  // Subtle architectural safe-zone grid lines
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
   ctx.lineWidth = 2;
   ctx.strokeRect(56, 72, CANVAS_WIDTH - 112, CANVAS_HEIGHT - 144);
@@ -270,8 +331,60 @@ function drawEmptySlotScene(ctx: CanvasRenderingContext2D, sceneIndex: number): 
 }
 
 /**
- * Draw rounded rectangle helper for crisp Canvas 2D badges & subtitle boxes.
+ * Continuous floating ambient dust & subtle soft bokeh overlay rendered across
+ * the full video timeline above all 4 clips so scenes feel unified in one space.
  */
+function drawAmbientParticles(ctx: CanvasRenderingContext2D, globalTime: number): void {
+  ctx.save();
+  // Soft large bokeh orbs (slow upward organic drift)
+  for (let i = 0; i < 12; i++) {
+    const seedX = (i * 193.7 + 70) % CANVAS_WIDTH;
+    const speedY = 26 + (i % 4) * 12;
+    const driftX = Math.sin(globalTime * (0.45 + (i % 3) * 0.15) + i * 1.7) * 42;
+    const x = (seedX + driftX + CANVAS_WIDTH) % CANVAS_WIDTH;
+    const y = CANVAS_HEIGHT - ((globalTime * speedY + i * 175) % (CANVAS_HEIGHT + 200)) + 100;
+    const radius = 18 + (i % 4) * 14;
+    const pulse = 0.55 + 0.45 * Math.sin(globalTime * 1.3 + i * 2.1);
+
+    // Outer soft halo
+    ctx.fillStyle =
+      i % 3 === 0
+        ? `rgba(250, 204, 21, ${0.045 * pulse})`
+        : `rgba(255, 255, 255, ${0.04 * pulse})`;
+    ctx.beginPath();
+    ctx.arc(x, y, radius * 1.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Inner bright core
+    ctx.fillStyle =
+      i % 3 === 0
+        ? `rgba(254, 240, 138, ${0.09 * pulse})`
+        : `rgba(255, 255, 255, ${0.08 * pulse})`;
+    ctx.beginPath();
+    ctx.arc(x, y, radius * 0.62, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Fine shimmering micro-dust motes
+  for (let m = 0; m < 22; m++) {
+    const baseX = (m * 97.3 + 40) % CANVAS_WIDTH;
+    const x = baseX + Math.cos(globalTime * 0.7 + m) * 28;
+    const y = CANVAS_HEIGHT - ((globalTime * (42 + (m % 5) * 14) + m * 113) % (CANVAS_HEIGHT + 80)) + 40;
+    const twinkle = 0.35 + 0.65 * Math.sin(globalTime * 2.2 + m * 1.4) ** 2;
+    const rad = 2.5 + (m % 3) * 1.8;
+
+    ctx.fillStyle =
+      m % 4 === 0
+        ? `rgba(250, 204, 21, ${0.22 * twinkle})`
+        : `rgba(244, 248, 255, ${0.20 * twinkle})`;
+    ctx.beginPath();
+    ctx.arc(x, y, rad, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -291,47 +404,99 @@ function drawRoundedRect(
 }
 
 /**
- * Draw Callout Badge at top-left safe area of the 9:16 frame.
+ * Draw an elegant frosted glassmorphism Callout Badge pill with smooth
+ * slide-in animation at the start of every scene.
  */
-function drawCalloutBadge(
+function drawGlassCalloutBadge(
   ctx: CanvasRenderingContext2D,
   label: string,
-  alpha: number
+  localTime: number,
+  transitionAlpha: number,
+  position: CalloutPosition
 ): void {
   const text = label.trim();
-  if (!text || alpha <= 0.01) return;
+  if (!text || transitionAlpha <= 0.01) return;
+
+  const slide = computeBadgeSlideIn(localTime);
+  const finalAlpha = Math.max(0, Math.min(1, slide.opacity * transitionAlpha));
+  if (finalAlpha <= 0.01) return;
 
   ctx.save();
-  ctx.globalAlpha = alpha;
-  ctx.font = '700 34px "Plus Jakarta Sans", sans-serif';
+  ctx.globalAlpha = finalAlpha;
+  ctx.font = '700 32px "Plus Jakarta Sans", sans-serif';
   const metrics = ctx.measureText(text);
-  const padX = 28;
-  const padY = 18;
-  const barWidth = 8;
-  const gap = 18;
-  const boxW = Math.min(CANVAS_WIDTH - 112, metrics.width + padX * 2 + barWidth + gap);
-  const boxH = 74;
-  const x = 56;
-  const y = 78;
 
-  // Semi-transparent dark container
-  drawRoundedRect(ctx, x, y, boxW, boxH, 16);
-  ctx.fillStyle = 'rgba(13, 15, 18, 0.78)';
+  const padLeft = 26;
+  const padRight = 32;
+  const dotSize = 14;
+  const dotGap = 16;
+  const boxH = 74;
+  const boxW = Math.min(
+    CANVAS_WIDTH - 104,
+    metrics.width + padLeft + padRight + dotSize + dotGap
+  );
+
+  const baseX = position === 'near-subject' ? 68 : 52;
+  const baseY = position === 'near-subject' ? 320 : 82;
+  const x = baseX + slide.offsetX;
+  const y = baseY;
+  const pillRadius = boxH / 2;
+
+  // Soft ambient shadow beneath glass pill
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+  ctx.shadowBlur = 24;
+  ctx.shadowOffsetY = 10;
+  drawRoundedRect(ctx, x, y, boxW, boxH, pillRadius);
+  // Frosted dark-glass gradient base
+  const glassGrad = ctx.createLinearGradient(x, y, x, y + boxH);
+  glassGrad.addColorStop(0, 'rgba(255, 255, 255, 0.20)');
+  glassGrad.addColorStop(0.45, 'rgba(18, 24, 36, 0.56)');
+  glassGrad.addColorStop(1, 'rgba(10, 14, 22, 0.68)');
+  ctx.fillStyle = glassGrad;
   ctx.fill();
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+  ctx.restore();
+
+  // Luminous glass border stroke
+  drawRoundedRect(ctx, x, y, boxW, boxH, pillRadius);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.30)';
   ctx.lineWidth = 2;
   ctx.stroke();
 
-  // Warm amber marker inside the badge
-  drawRoundedRect(ctx, x + padX - 4, y + 18, barWidth, boxH - 36, 4);
-  ctx.fillStyle = '#FACC15';
+  // Subtle top inner specular highlight arc
+  ctx.save();
+  drawRoundedRect(ctx, x + 2, y + 2, boxW - 4, boxH / 2 - 2, pillRadius);
+  const sheen = ctx.createLinearGradient(x, y, x, y + boxH / 2);
+  sheen.addColorStop(0, 'rgba(255, 255, 255, 0.16)');
+  sheen.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = sheen;
+  ctx.fill();
+  ctx.restore();
+
+  // Amber glowing indicator dot inside glass pill
+  const dotCx = x + padLeft + dotSize / 2;
+  const dotCy = y + boxH / 2;
+  ctx.fillStyle = 'rgba(250, 204, 21, 0.28)';
+  ctx.beginPath();
+  ctx.arc(dotCx, dotCy, dotSize * 0.9, 0, Math.PI * 2);
   ctx.fill();
 
-  // Badge label text
+  ctx.fillStyle = '#FACC15';
+  ctx.beginPath();
+  ctx.arc(dotCx, dotCy, dotSize * 0.48, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Crisp white badge typography
   ctx.fillStyle = '#FFFFFF';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(text, x + padX + barWidth + gap - 4, y + boxH / 2 + 1, boxW - padX * 2 - barWidth - gap);
+  ctx.fillText(
+    text,
+    x + padLeft + dotSize + dotGap,
+    y + boxH / 2 + 1,
+    boxW - padLeft - padRight - dotSize - dotGap
+  );
+
   ctx.restore();
 }
 
@@ -342,15 +507,14 @@ interface WrappedToken {
 }
 
 /**
- * Wrap tokenized subtitle text cleanly across multiple centered lines,
- * preserving #FACC15 keyword highlights and #FFFFFF standard text.
+ * Wrap tokenized short subtitle chunk cleanly across at most 2 compact centered lines.
  */
 function layoutSubtitleLines(
   ctx: CanvasRenderingContext2D,
   tokens: SubtitleToken[],
-  maxWidth: number
+  maxWidth: number,
+  fontSize: number
 ): WrappedToken[][] {
-  // Break tokens into atomic word + space chunks so wrapping never cuts inside a word
   const chunks: Array<{ text: string; isKeyword: boolean }> = [];
   for (const token of tokens) {
     const parts = token.text.split(/(\s+)/);
@@ -370,12 +534,11 @@ function layoutSubtitleLines(
     if (isWhitespace && currentLine.length === 0) continue;
 
     ctx.font = chunk.isKeyword
-      ? '800 46px "Plus Jakarta Sans", sans-serif'
-      : '600 46px "Plus Jakarta Sans", sans-serif';
+      ? `800 ${fontSize}px "Plus Jakarta Sans", sans-serif`
+      : `700 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
     const chunkWidth = ctx.measureText(chunk.text).width;
 
     if (currentLine.length > 0 && currentWidth + chunkWidth > maxWidth && !isWhitespace) {
-      // Trim trailing whitespace on finished line
       while (
         currentLine.length > 0 &&
         /^\s+$/.test(currentLine[currentLine.length - 1].text)
@@ -403,77 +566,113 @@ function layoutSubtitleLines(
     }
   }
 
-  return lines;
+  return lines.slice(0, 2);
 }
 
 /**
- * Draw lower-third semi-transparent dark subtitle box with #FACC15 keywords & #FFFFFF words.
+ * Draw dynamic short-chunk subtitles (max 2 lines / 4-6 words) with smooth
+ * 0.15s pop-in / fade-up animation, #FACC15 keywords, and either clean modern
+ * stroked text (no big black box) or an ultra-slim tight pill.
  */
-function drawSubtitleBox(
+function drawDynamicSubtitle(
   ctx: CanvasRenderingContext2D,
-  text: string,
-  keywords: string[]
+  entry: SubtitleEntry,
+  currentTime: number,
+  keywords: string[],
+  style: SubtitleStyle
 ): void {
-  const clean = text.trim();
+  const clean = entry.text.trim();
   if (!clean) return;
 
+  const elapsed = Math.max(0, currentTime - entry.start);
+  const pop = computeSubtitlePopIn(elapsed);
+  if (pop.opacity <= 0.01) return;
+
+  const fontSize = style === 'clean' ? 56 : 50;
+  const lineHeight = style === 'clean' ? 74 : 66;
   const tokens = tokenizeSubtitleLine(clean, keywords);
-  const maxTextWidth = CANVAS_WIDTH - 192; // generous 96px side margins
-  const lines = layoutSubtitleLines(ctx, tokens, maxTextWidth);
+  const maxTextWidth = CANVAS_WIDTH - 160;
+  const lines = layoutSubtitleLines(ctx, tokens, maxTextWidth, fontSize);
   if (lines.length === 0) return;
 
-  const lineHeight = 64;
-  const padX = 44;
-  const padY = 32;
-
-  let widestLine = 0;
-  for (const line of lines) {
-    const w = line.reduce((sum, item) => sum + item.width, 0);
-    if (w > widestLine) widestLine = w;
-  }
-
-  const boxW = Math.min(CANVAS_WIDTH - 96, widestLine + padX * 2);
-  const boxH = lines.length * lineHeight + padY * 2 - 8;
-  const boxX = (CANVAS_WIDTH - boxW) / 2;
-  // Lower third center around y = 1520
-  const boxY = Math.min(CANVAS_HEIGHT - 160 - boxH, Math.max(1260, 1510 - boxH / 2));
+  const anchorCenterY = 1490;
+  const totalTextHeight = lines.length * lineHeight;
 
   ctx.save();
-  drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 24);
-  ctx.fillStyle = 'rgba(10, 12, 16, 0.80)';
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
+  ctx.globalAlpha = pop.opacity;
+  ctx.translate(CANVAS_WIDTH / 2, anchorCenterY + pop.offsetY);
+  ctx.scale(pop.scale, pop.scale);
+  ctx.translate(-CANVAS_WIDTH / 2, -anchorCenterY);
 
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
 
-  lines.forEach((line, rowIdx) => {
-    const lineW = line.reduce((sum, item) => sum + item.width, 0);
-    let cursorX = (CANVAS_WIDTH - lineW) / 2;
-    const baselineY = boxY + padY + rowIdx * lineHeight + lineHeight * 0.44;
+  if (style === 'slim-pill') {
+    // Tight slim frosted pill wrapping each line's exact width (never a large bottom box)
+    lines.forEach((line, rowIdx) => {
+      const lineW = line.reduce((sum, item) => sum + item.width, 0);
+      const pillPadX = 30;
+      const pillH = lineHeight - 6;
+      const pillW = Math.min(CANVAS_WIDTH - 96, lineW + pillPadX * 2);
+      const pillX = (CANVAS_WIDTH - pillW) / 2;
+      const centerY =
+        anchorCenterY - totalTextHeight / 2 + rowIdx * (lineHeight + 8) + lineHeight / 2;
+      const pillY = centerY - pillH / 2;
 
-    for (const chunk of line) {
-      ctx.font = chunk.isKeyword
-        ? '800 46px "Plus Jakarta Sans", sans-serif'
-        : '600 46px "Plus Jakarta Sans", sans-serif';
-      ctx.fillStyle = chunk.isKeyword ? '#FACC15' : '#FFFFFF';
-      ctx.fillText(chunk.text, cursorX, baselineY);
-      cursorX += chunk.width;
-    }
-  });
+      drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 18);
+      ctx.fillStyle = 'rgba(10, 12, 16, 0.54)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      let cursorX = (CANVAS_WIDTH - lineW) / 2;
+      for (const chunk of line) {
+        ctx.font = chunk.isKeyword
+          ? `800 ${fontSize}px "Plus Jakarta Sans", sans-serif`
+          : `700 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
+        ctx.fillStyle = chunk.isKeyword ? '#FACC15' : '#FFFFFF';
+        ctx.fillText(chunk.text, cursorX, centerY + 1);
+        cursorX += chunk.width;
+      }
+    });
+  } else {
+    // Clean modern borderless text with crisp dark stroke + soft cinematic drop shadow
+    ctx.lineJoin = 'round';
+    ctx.miterLimit = 2;
+
+    lines.forEach((line, rowIdx) => {
+      const lineW = line.reduce((sum, item) => sum + item.width, 0);
+      let cursorX = (CANVAS_WIDTH - lineW) / 2;
+      const centerY = anchorCenterY - totalTextHeight / 2 + rowIdx * lineHeight + lineHeight / 2;
+
+      for (const chunk of line) {
+        ctx.font = chunk.isKeyword
+          ? `800 ${fontSize}px "Plus Jakarta Sans", sans-serif`
+          : `700 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
+
+        // Soft drop shadow + crisp dark edge stroke for 100% legibility on any video
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.78)';
+        ctx.shadowBlur = 18;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 6;
+        ctx.strokeStyle = 'rgba(8, 10, 14, 0.92)';
+        ctx.lineWidth = 11;
+        ctx.strokeText(chunk.text, cursorX, centerY);
+        ctx.restore();
+
+        ctx.fillStyle = chunk.isKeyword ? '#FACC15' : '#FFFFFF';
+        ctx.fillText(chunk.text, cursorX, centerY);
+        cursorX += chunk.width;
+      }
+    });
+  }
 
   ctx.restore();
 }
 
-/**
- * Draw the thin top-edge progress bar from 0% to 100% matching audio duration.
- */
-function drawTopProgressBar(
-  ctx: CanvasRenderingContext2D,
-  progress: number
-): void {
+function drawTopProgressBar(ctx: CanvasRenderingContext2D, progress: number): void {
   const clamped = Math.max(0, Math.min(1, progress));
   const barHeight = 12;
 
@@ -486,27 +685,27 @@ function drawTopProgressBar(
   ctx.restore();
 }
 
-/**
- * Render a single video slot layer (uploaded MP4, demo procedural visual, or empty canvas).
- */
 function drawSceneLayer(
   ctx: CanvasRenderingContext2D,
   slot: RenderSlotVisual | undefined,
   sceneIndex: number,
   localTime: number,
+  sceneDuration: number,
   alpha: number
 ): void {
   if (alpha <= 0.005) return;
+  const kb = computeKenBurnsTransform(localTime, sceneDuration, sceneIndex);
+
   ctx.save();
   ctx.globalAlpha = alpha;
 
   if (slot?.hasVideo && slot.videoEl) {
-    const drawn = drawVideoCover(ctx, slot.videoEl);
+    const drawn = drawVideoCoverWithKenBurns(ctx, slot, kb);
     if (!drawn) {
       drawEmptySlotScene(ctx, sceneIndex);
     }
   } else if (slot?.isDemo) {
-    drawDemoScene(ctx, sceneIndex, localTime);
+    drawDemoScene(ctx, sceneIndex, localTime, kb);
   } else {
     drawEmptySlotScene(ctx, sceneIndex);
   }
@@ -516,11 +715,12 @@ function drawSceneLayer(
 
 /**
  * Master 1080x1920 frame compositor:
- * 1. Active video scene(s) with smooth 0.4s cross-fade
- * 2. Measured bottom contrast scrim for readable lower-third subtitles
- * 3. Top-left Callout Badge (cross-faded with scene)
- * 4. Lower-third subtitle box (#FACC15 keywords + #FFFFFF text)
- * 5. Thin top-edge progress bar (0% -> 100%)
+ * 1. Active video scene(s) with Ken Burns zoom (1.00 -> 1.06) & smooth 0.5s cross-dissolve
+ * 2. Optional continuous floating ambient dust / bokeh particles unifying all 4 clips
+ * 3. Subtle edge scrim for typography legibility
+ * 4. Glassmorphism Callout Badge with smooth slide-in animation per scene
+ * 5. Dynamic 4-6 word chunked subtitles with 0.15s pop-in / fade-up & #FACC15 keywords
+ * 6. Thin top-edge progress bar (0% -> 100%)
  */
 export function renderCompositionFrame(
   ctx: CanvasRenderingContext2D,
@@ -534,48 +734,94 @@ export function renderCompositionFrame(
   const primarySlot = frame.slots[mix.primaryIndex];
   const secondarySlot = mix.secondaryIndex !== null ? frame.slots[mix.secondaryIndex] : undefined;
 
-  // Draw base outgoing scene at full opacity when transitioning, then blend incoming on top
-  // so there is zero dark dip during the 0.4s cross-fade!
   if (mix.isTransitioning && secondarySlot !== undefined && mix.secondaryIndex !== null) {
-    drawSceneLayer(ctx, primarySlot, mix.primaryIndex, mix.primaryLocalTime, 1);
+    drawSceneLayer(
+      ctx,
+      primarySlot,
+      mix.primaryIndex,
+      mix.primaryLocalTime,
+      mix.primarySceneDuration,
+      1
+    );
     drawSceneLayer(
       ctx,
       secondarySlot,
       mix.secondaryIndex,
       mix.secondaryLocalTime,
+      mix.secondarySceneDuration,
       mix.secondaryAlpha
     );
   } else {
-    drawSceneLayer(ctx, primarySlot, mix.primaryIndex, mix.primaryLocalTime, 1);
+    drawSceneLayer(
+      ctx,
+      primarySlot,
+      mix.primaryIndex,
+      mix.primaryLocalTime,
+      mix.primarySceneDuration,
+      1
+    );
   }
 
-  // Subtle top and lower-third scrim for consistent text legibility over bright footage
-  const bottomScrim = ctx.createLinearGradient(0, CANVAS_HEIGHT * 0.58, 0, CANVAS_HEIGHT);
-  bottomScrim.addColorStop(0, 'rgba(0, 0, 0, 0)');
-  bottomScrim.addColorStop(0.5, 'rgba(0, 0, 0, 0.28)');
-  bottomScrim.addColorStop(1, 'rgba(0, 0, 0, 0.65)');
-  ctx.fillStyle = bottomScrim;
-  ctx.fillRect(0, CANVAS_HEIGHT * 0.58, CANVAS_WIDTH, CANVAS_HEIGHT * 0.42);
+  // Continuous ambient dust / bokeh particles across the full timeline
+  if (frame.enableAmbientParticles) {
+    drawAmbientParticles(ctx, frame.currentTime);
+  }
 
-  // Top-left Callout Badge (smoothly cross-faded between scenes)
+  // Soft lower vignette scrim so borderless typography remains crisp over bright highlights
+  const bottomScrim = ctx.createLinearGradient(0, CANVAS_HEIGHT * 0.64, 0, CANVAS_HEIGHT);
+  bottomScrim.addColorStop(0, 'rgba(0, 0, 0, 0)');
+  bottomScrim.addColorStop(0.55, 'rgba(0, 0, 0, 0.24)');
+  bottomScrim.addColorStop(1, 'rgba(0, 0, 0, 0.56)');
+  ctx.fillStyle = bottomScrim;
+  ctx.fillRect(0, CANVAS_HEIGHT * 0.64, CANVAS_WIDTH, CANVAS_HEIGHT * 0.36);
+
+  // Glassmorphism Callout Badge with smooth slide-in per scene
   if (mix.isTransitioning && secondarySlot !== undefined) {
     if (primarySlot?.callout) {
-      drawCalloutBadge(ctx, primarySlot.callout, mix.primaryAlpha);
+      drawGlassCalloutBadge(
+        ctx,
+        primarySlot.callout,
+        mix.primaryLocalTime,
+        mix.primaryAlpha,
+        frame.calloutPosition
+      );
     }
     if (secondarySlot?.callout) {
-      drawCalloutBadge(ctx, secondarySlot.callout, mix.secondaryAlpha);
+      drawGlassCalloutBadge(
+        ctx,
+        secondarySlot.callout,
+        mix.secondaryLocalTime,
+        mix.secondaryAlpha,
+        frame.calloutPosition
+      );
     }
   } else if (primarySlot?.callout) {
-    drawCalloutBadge(ctx, primarySlot.callout, 1);
+    drawGlassCalloutBadge(
+      ctx,
+      primarySlot.callout,
+      mix.primaryLocalTime,
+      1,
+      frame.calloutPosition
+    );
   }
 
-  // Lower-third subtitle box
-  const activeSubtitle = getActiveSubtitle(frame.subtitles, frame.currentTime);
+  // Dynamic short-chunk subtitle with 0.15s pop-in / fade-up
+  const activeSubtitle = getActiveSubtitle(
+    frame.subtitles,
+    frame.currentTime,
+    END_BUFFER_SECONDS
+  );
   if (activeSubtitle) {
-    drawSubtitleBox(ctx, activeSubtitle.text, frame.keywords);
+    drawDynamicSubtitle(
+      ctx,
+      activeSubtitle,
+      frame.currentTime,
+      frame.keywords,
+      frame.subtitleStyle
+    );
   }
 
-  // Top thin progress bar (0% -> 100%)
+  // Thin top progress bar (0% -> 100%)
   const progress =
     frame.totalDuration > 0 ? frame.currentTime / frame.totalDuration : 0;
   drawTopProgressBar(ctx, progress);

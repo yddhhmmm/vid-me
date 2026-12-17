@@ -233,7 +233,16 @@ export class AudioMixerSession {
       bgmSource.buffer = options.bgm;
       bgmSource.loop = true;
       const bgmGain = ctx.createGain();
-      bgmGain.gain.value = Math.max(0, Math.min(1, options.bgmVolume));
+      const targetVol = Math.max(0, Math.min(1, options.bgmVolume));
+      bgmGain.gain.setValueAtTime(targetVol, ctx.currentTime);
+
+      // Gentle fade-out during the final 0.7s buffer tail
+      if (remaining > 0.85) {
+        const fadeStart = ctx.currentTime + Math.max(0, remaining - 0.7);
+        bgmGain.gain.setValueAtTime(targetVol, fadeStart);
+        bgmGain.gain.linearRampToValueAtTime(0.0001, ctx.currentTime + remaining);
+      }
+
       bgmSource.connect(bgmGain);
       bgmGain.connect(masterGain);
 
